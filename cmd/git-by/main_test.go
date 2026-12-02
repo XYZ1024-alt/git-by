@@ -91,6 +91,9 @@ func newTestRepo(t *testing.T) *testEnv {
 	binDir := filepath.Dir(binPath)
 
 	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	homeDir := filepath.Join(root, "home")
 	repoDir := filepath.Join(root, "repo")
 	if err := os.MkdirAll(homeDir, 0o755); err != nil {

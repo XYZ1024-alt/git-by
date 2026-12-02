@@ -549,10 +549,19 @@ func TestRenderSVG_M4ToolsTrendsReposAndShields(t *testing.T) {
 	}
 }
 
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(dir)
+}
+
 func TestCollectMulti_DeduplicatesDuplicateAndOverlappingRepos(t *testing.T) {
 	t.Parallel()
 
-	parent := t.TempDir()
+	parent := canonicalTempDir(t)
 	r1 := filepath.Join(parent, "repo-one")
 	r2 := filepath.Join(parent, "repo-two")
 	initTempRepo(t, r1)
@@ -781,7 +790,7 @@ func TestRenderSVG_NaNAndInfGuards(t *testing.T) {
 func TestCollectMulti_MetadataDirsAndWindowsJunctions(t *testing.T) {
 	t.Parallel()
 
-	parent := t.TempDir()
+	parent := canonicalTempDir(t)
 	r1 := filepath.Join(parent, "repo-one")
 	initTempRepo(t, r1)
 
