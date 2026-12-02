@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 )
@@ -26,7 +27,12 @@ const (
 // Load reads provenance metadata from sessionFilePath.
 // If sessionFilePath does not exist, it returns an empty Metadata, exists=false, and err=nil.
 func Load(sessionFilePath string) (meta provenance.Metadata, exists bool, err error) {
-	data, err := os.ReadFile(sessionFilePath)
+	var data []byte
+	err = retryOnSharingViolation(func() error {
+		var readErr error
+		data, readErr = os.ReadFile(sessionFilePath)
+		return readErr
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return provenance.Metadata{}, false, nil
@@ -75,7 +81,9 @@ func Save(sessionFilePath string, meta provenance.Metadata) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp session file: %w", err)
 	}
-	if err := os.Rename(tmpName, sessionFilePath); err != nil {
+	if err := retryOnSharingViolation(func() error {
+		return os.Rename(tmpName, sessionFilePath)
+	}); err != nil {
 		return fmt.Errorf("rename session file to %s: %w", sessionFilePath, err)
 	}
 	renamed = true
@@ -84,10 +92,35 @@ func Save(sessionFilePath string, meta provenance.Metadata) error {
 
 // Clear removes sessionFilePath if present. Missing files are ignored.
 func Clear(sessionFilePath string) error {
-	if err := os.Remove(sessionFilePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	err := retryOnSharingViolation(func() error {
+		return os.Remove(sessionFilePath)
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove session file %s: %w", sessionFilePath, err)
 	}
 	return nil
+}
+
+func retryOnSharingViolation(fn func() error) error {
+	const maxAttempts = 40
+	backoff := 500 * time.Microsecond
+	const maxBackoff = 10 * time.Millisecond
+
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = fn()
+		if err == nil || !isTransientSharingErr(err) {
+			return err
+		}
+		time.Sleep(backoff)
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+	return err
 }
 
 // ApplyRole updates meta with the specified role, model(s), optional harness, and optional tools.
@@ -204,6 +237,103 @@ func Merge(base, override provenance.Metadata) provenance.Metadata {
 	}
 
 	return out
+}
+
+// UnsetRole removes a single provenance role, harness, all tools, or specific tool(s) from meta.
+// It returns changed=true if meta was modified.
+func UnsetRole(meta *provenance.Metadata, target string, tool string) (changed bool, err error) {
+	if meta == nil {
+		return false, errors.New("nil metadata pointer")
+	}
+
+	t := strings.ToLower(strings.TrimSpace(target))
+	trimmedTool := strings.TrimSpace(tool)
+
+	if trimmedTool != "" {
+		if t != "" && t != "tool" && t != "tools" {
+			return false, fmt.Errorf("cannot combine target %q with specific tool %q", target, tool)
+		}
+		toRemove := splitCommaUnique(tool)
+		if len(toRemove) == 0 {
+			return false, errors.New("tool name cannot be empty")
+		}
+		removeSet := make(map[string]struct{}, len(toRemove))
+		for _, item := range toRemove {
+			removeSet[item] = struct{}{}
+		}
+		var kept []string
+		for _, existing := range meta.Tools {
+			trimmed := strings.TrimSpace(existing)
+			if trimmed == "" {
+				continue
+			}
+			if _, drop := removeSet[trimmed]; drop {
+				changed = true
+				continue
+			}
+			kept = append(kept, trimmed)
+		}
+		if changed {
+			if len(kept) == 0 {
+				meta.Tools = nil
+			} else {
+				meta.Tools = kept
+			}
+		}
+		return changed, nil
+	}
+
+	switch t {
+	case "":
+		return false, errors.New("unset target is required (role, harness, or tools)")
+	case "harness":
+		if strings.TrimSpace(meta.Harness) != "" {
+			changed = true
+		}
+		meta.Harness = ""
+		return changed, nil
+	case "tools":
+		if len(meta.Tools) > 0 {
+			changed = true
+		}
+		meta.Tools = nil
+		return changed, nil
+	case "tool":
+		return false, errors.New("tool name is required when unsetting \"tool\" (use \"tools\" to clear all tools)")
+	default:
+		role, err := provenance.ParseRole(t)
+		if err != nil {
+			return false, fmt.Errorf("unknown unset target %q (expected role, harness, or tools): %w", target, err)
+		}
+		switch role {
+		case provenance.RoleOrchestrator:
+			if strings.TrimSpace(meta.Orchestrator) != "" {
+				changed = true
+			}
+			meta.Orchestrator = ""
+		case provenance.RolePlanner:
+			if strings.TrimSpace(meta.Planner) != "" {
+				changed = true
+			}
+			meta.Planner = ""
+		case provenance.RoleImplementer:
+			if len(meta.Implementers) > 0 {
+				changed = true
+			}
+			meta.Implementers = nil
+		case provenance.RoleReviewer:
+			if strings.TrimSpace(meta.Reviewer) != "" {
+				changed = true
+			}
+			meta.Reviewer = ""
+		case provenance.RoleCommitter:
+			if strings.TrimSpace(meta.Committer) != "" {
+				changed = true
+			}
+			meta.Committer = ""
+		}
+		return changed, nil
+	}
 }
 
 func splitCommaUnique(raw string) []string {

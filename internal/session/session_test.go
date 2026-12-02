@@ -301,3 +301,157 @@ func TestFromEnvAndMerge(t *testing.T) {
 		t.Fatal("Merge aliased slices from base")
 	}
 }
+
+func TestUnsetRole(t *testing.T) {
+	t.Parallel()
+
+	if _, err := session.UnsetRole(nil, "impl", ""); err == nil {
+		t.Fatal("expected error for nil metadata")
+	}
+
+	fullMeta := func() provenance.Metadata {
+		return provenance.Metadata{
+			Orchestrator: "anthropic/claude-opus-4",
+			Planner:      "openai/o3",
+			Implementers: []string{"openai/gpt-6-astra", "anthropic/claude-sonnet-4"},
+			Reviewer:     "google/gemini-2.5-pro",
+			Committer:    "anthropic/claude-haiku-4",
+			Harness:      "pi@1.0.0",
+			Tools:        []string{"golangci-lint", "go-test", "go-vet"},
+		}
+	}
+
+	t.Run("scalar role aliases and idempotency", func(t *testing.T) {
+		cases := []struct {
+			alias string
+			check func(provenance.Metadata) string
+		}{
+			{"orchestrator", func(m provenance.Metadata) string { return m.Orchestrator }},
+			{"orch", func(m provenance.Metadata) string { return m.Orchestrator }},
+			{"planner", func(m provenance.Metadata) string { return m.Planner }},
+			{"plan", func(m provenance.Metadata) string { return m.Planner }},
+			{"reviewer", func(m provenance.Metadata) string { return m.Reviewer }},
+			{"rev", func(m provenance.Metadata) string { return m.Reviewer }},
+			{"committer", func(m provenance.Metadata) string { return m.Committer }},
+			{"commit", func(m provenance.Metadata) string { return m.Committer }},
+		}
+		for _, tc := range cases {
+			m := fullMeta()
+			changed, err := session.UnsetRole(&m, tc.alias, "")
+			if err != nil || !changed {
+				t.Fatalf("UnsetRole(%q) = (%v, %v), want (true, nil)", tc.alias, changed, err)
+			}
+			if tc.check(m) != "" {
+				t.Fatalf("UnsetRole(%q) did not clear field: %+v", tc.alias, m)
+			}
+			// Second call is a no-op with changed=false.
+			changed, err = session.UnsetRole(&m, tc.alias, "")
+			if err != nil || changed {
+				t.Fatalf("second UnsetRole(%q) = (%v, %v), want (false, nil)", tc.alias, changed, err)
+			}
+		}
+	})
+
+	t.Run("implementer aliases clear slice to nil", func(t *testing.T) {
+		for _, alias := range []string{"implementer", "impl", "code"} {
+			m := fullMeta()
+			changed, err := session.UnsetRole(&m, alias, "")
+			if err != nil || !changed {
+				t.Fatalf("UnsetRole(%q) = (%v, %v), want (true, nil)", alias, changed, err)
+			}
+			if m.Implementers != nil {
+				t.Fatalf("Implementers after UnsetRole(%q) = %#v, want nil", alias, m.Implementers)
+			}
+			if m.Planner == "" || m.Harness == "" || len(m.Tools) == 0 {
+				t.Fatalf("UnsetRole(%q) modified unrelated fields: %+v", alias, m)
+			}
+		}
+	})
+
+	t.Run("harness and all tools", func(t *testing.T) {
+		m := fullMeta()
+		changed, err := session.UnsetRole(&m, "harness", "")
+		if err != nil || !changed || m.Harness != "" {
+			t.Fatalf("UnsetRole(harness) = (%v, %v, %q)", changed, err, m.Harness)
+		}
+		changed, err = session.UnsetRole(&m, "harness", "")
+		if err != nil || changed {
+			t.Fatalf("idempotent UnsetRole(harness) = (%v, %v)", changed, err)
+		}
+
+		changed, err = session.UnsetRole(&m, "tools", "")
+		if err != nil || !changed || m.Tools != nil {
+			t.Fatalf("UnsetRole(tools) = (%v, %v, %#v)", changed, err, m.Tools)
+		}
+	})
+
+	t.Run("specific tool removal preserves order and sets nil when empty", func(t *testing.T) {
+		m := fullMeta()
+		changed, err := session.UnsetRole(&m, "", "nonexistent")
+		if err != nil || changed {
+			t.Fatalf("UnsetRole missing tool = (%v, %v), want (false, nil)", changed, err)
+		}
+
+		changed, err = session.UnsetRole(&m, "", "go-test")
+		if err != nil || !changed {
+			t.Fatalf("UnsetRole(go-test) = (%v, %v), want (true, nil)", changed, err)
+		}
+		if !reflect.DeepEqual(m.Tools, []string{"golangci-lint", "go-vet"}) {
+			t.Fatalf("Tools = %v, want [golangci-lint go-vet]", m.Tools)
+		}
+
+		changed, err = session.UnsetRole(&m, "tool", "golangci-lint, go-vet")
+		if err != nil || !changed {
+			t.Fatalf("UnsetRole(tool, comma) = (%v, %v), want (true, nil)", changed, err)
+		}
+		if m.Tools != nil {
+			t.Fatalf("Tools = %#v, want nil", m.Tools)
+		}
+	})
+
+	t.Run("error cases", func(t *testing.T) {
+		m := fullMeta()
+		badCases := []struct {
+			target string
+			tool   string
+		}{
+			{"", ""},
+			{"author", ""},
+			{"tool", ""},
+			{"impl", "go-test"},
+			{"tool", " , "},
+		}
+		for _, tc := range badCases {
+			if _, err := session.UnsetRole(&m, tc.target, tc.tool); err == nil {
+				t.Errorf("UnsetRole(%q, %q) expected error, got nil", tc.target, tc.tool)
+			}
+		}
+	})
+
+	t.Run("Save Load IsEmpty Clear round-trip", func(t *testing.T) {
+		sessionPath := filepath.Join(t.TempDir(), session.SessionFileName)
+		m := provenance.Metadata{
+			Implementers: []string{"openai/gpt-6-astra"},
+			Tools:        []string{"go-test"},
+		}
+		if err := session.Save(sessionPath, m); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		loaded, exists, err := session.Load(sessionPath)
+		if err != nil || !exists {
+			t.Fatalf("Load = (%v, %v)", exists, err)
+		}
+		if _, err := session.UnsetRole(&loaded, "impl", ""); err != nil {
+			t.Fatalf("UnsetRole impl: %v", err)
+		}
+		if _, err := session.UnsetRole(&loaded, "", "go-test"); err != nil {
+			t.Fatalf("UnsetRole go-test: %v", err)
+		}
+		if !loaded.IsEmpty() {
+			t.Fatalf("expected IsEmpty() after unsetting all fields, got %+v", loaded)
+		}
+		if err := session.Clear(sessionPath); err != nil {
+			t.Fatalf("Clear: %v", err)
+		}
+	})
+}

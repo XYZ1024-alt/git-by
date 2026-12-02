@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -24,8 +25,10 @@ func setupTestRepo(t *testing.T) testEnv {
 	}
 
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("GIT_CEILING_DIRECTORIES", root)
 	// Clear any ambient git env vars that could interfere with tests.
 	t.Setenv("GIT_AUTHOR_NAME", "")
@@ -478,8 +481,9 @@ func TestCommit_PreCommitExitCodeHuskyZeroArgAndPrepareCommitMsgChaining(t *test
 	if err != nil {
 		t.Fatalf("read argZeroRecord: %v", err)
 	}
-	if string(gotArg0) != preCommitPath {
-		t.Errorf("inside pre-commit $0 = %q, want %q", string(gotArg0), preCommitPath)
+	wantArg0 := hookExecPath(runtime.GOOS, preCommitPath)
+	if string(gotArg0) != wantArg0 {
+		t.Errorf("inside pre-commit $0 = %q, want %q", string(gotArg0), wantArg0)
 	}
 
 	body := mustGit(t, env.repoDir, "log", "-1", "--format=%B")
@@ -721,6 +725,13 @@ func TestInstallAndUninstallHooks_Global(t *testing.T) {
 	}
 }
 
+type modeFileInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (m modeFileInfo) Mode() os.FileMode { return m.mode }
+
 func TestIsHookRunnable_CrossPlatform(t *testing.T) {
 	dir := t.TempDir()
 
@@ -783,7 +794,12 @@ func TestIsHookRunnable_CrossPlatform(t *testing.T) {
 			if err != nil {
 				t.Fatalf("stat %s: %v", tc.path, err)
 			}
-			if got := isHookRunnable("linux", tc.path, info); got != tc.wantLinux {
+			linuxInfo := info
+			if runtime.GOOS == "windows" && tc.wantLinux {
+				// NTFS lacks POSIX execute bits; simulate 0o755 so the Linux branch logic is exercised on Windows too.
+				linuxInfo = modeFileInfo{FileInfo: info, mode: 0o755}
+			}
+			if got := isHookRunnable("linux", tc.path, linuxInfo); got != tc.wantLinux {
 				t.Errorf("isHookRunnable(linux, %s) = %v, want %v", tc.path, got, tc.wantLinux)
 			}
 			if got := isHookRunnable("windows", tc.path, info); got != tc.wantWindows {
@@ -1185,5 +1201,62 @@ func TestRepo_LookupEnvInjection(t *testing.T) {
 	wantHooksDir := filepath.Join(injectedHome, "injected-hooks")
 	if hooksDir != wantHooksDir {
 		t.Errorf("EffectiveHooksDir = %q, want %q", hooksDir, wantHooksDir)
+	}
+}
+
+func TestHookScope_LookupEnvHomeResolution(t *testing.T) {
+	env := setupTestRepo(t)
+	outsideDir := filepath.Join(env.root, "outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("mkdir outsideDir: %v", err)
+	}
+
+	// Verify HOME takes precedence over USERPROFILE via HookScope.LookupEnv.
+	homePreferred := filepath.Join(env.root, "home-preferred")
+	userProfileFallback := filepath.Join(env.root, "userprofile-fallback")
+	if err := os.MkdirAll(homePreferred, 0o755); err != nil {
+		t.Fatalf("mkdir homePreferred: %v", err)
+	}
+	if err := os.MkdirAll(userProfileFallback, 0o755); err != nil {
+		t.Fatalf("mkdir userProfileFallback: %v", err)
+	}
+
+	mustGit(t, outsideDir, "config", "--global", "core.hooksPath", "~/scoped-hooks")
+
+	lookupHomeFirst := func(key string) (string, bool) {
+		switch key {
+		case "HOME":
+			return homePreferred, true
+		case "USERPROFILE":
+			return userProfileFallback, true
+		default:
+			return "", false
+		}
+	}
+	hooksDir, err := InstallHooks(outsideDir, HookScope{Global: true, LookupEnv: lookupHomeFirst})
+	if err != nil {
+		t.Fatalf("InstallHooks(HOME preferred): %v", err)
+	}
+	wantHomeHooks := filepath.Join(homePreferred, "scoped-hooks")
+	if hooksDir != wantHomeHooks {
+		t.Fatalf("InstallHooks(HOME preferred) = %q, want %q", hooksDir, wantHomeHooks)
+	}
+	if _, err := UninstallHooks(outsideDir, HookScope{Global: true, LookupEnv: lookupHomeFirst}); err != nil {
+		t.Fatalf("UninstallHooks(HOME preferred): %v", err)
+	}
+
+	// Verify resolveHomeDir falls back to USERPROFILE on Windows when HOME is empty.
+	lookupUserProfileOnly := func(key string) (string, bool) {
+		if key == "USERPROFILE" {
+			return userProfileFallback, true
+		}
+		return "", false
+	}
+	resolved, err := resolveHomeDir(lookupUserProfileOnly)
+	if err != nil {
+		t.Fatalf("resolveHomeDir(USERPROFILE only): %v", err)
+	}
+	if runtime.GOOS == "windows" && resolved != userProfileFallback {
+		t.Fatalf("resolveHomeDir(USERPROFILE only) = %q, want %q", resolved, userProfileFallback)
 	}
 }

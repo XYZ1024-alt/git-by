@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -211,9 +212,13 @@ func TestGlobalAutoDetectionSafetyAndRoundtrip(t *testing.T) {
 	if !bytes.Contains(piUpdated, []byte("--harness pi")) {
 		t.Fatalf("expected '--harness pi' in APPEND_SYSTEM.md")
 	}
-	// Verify file permissions preserved on APPEND_SYSTEM.md (0600).
-	if info, err := os.Stat(piPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected mode 0600 preserved on %s, got %v (err=%v)", piPath, info.Mode().Perm(), err)
+	// Verify file permissions preserved on APPEND_SYSTEM.md (0600 on POSIX).
+	info, err := os.Stat(piPath)
+	if err != nil {
+		t.Fatalf("stat %s: %v", piPath, err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected mode 0600 preserved on %s, got %v", piPath, info.Mode().Perm())
 	}
 
 	// 3. Stale block update + second-run idempotency.
@@ -959,4 +964,133 @@ func assertFileExists(t *testing.T, path string) {
 	if info.IsDir() {
 		t.Fatalf("expected %s to be a file, got directory", path)
 	}
+}
+
+func TestRenderManagedBlock_VersionAndModels(t *testing.T) {
+	t.Parallel()
+
+	block := RenderManagedBlock("pi")
+	wantPrefix := MarkerStart + "\n<!-- git-by:version 1 -->\n"
+	if !strings.HasPrefix(block, wantPrefix) {
+		t.Fatalf("expected prefix %q, got:\n%s", wantPrefix, block)
+	}
+	for _, wantModel := range []string{
+		"anthropic/claude-sonnet-5.5",
+		"google/gemini-4-carbon",
+		"openai/gpt-6-astra",
+	} {
+		if !strings.Contains(block, wantModel) {
+			t.Fatalf("expected README-aligned model %q in managed block:\n%s", wantModel, block)
+		}
+	}
+}
+
+func TestDiagnoseTargets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("project_missing_current_crlf_outdated_drifted", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		agentsPath := filepath.Join(root, "AGENTS.md")
+		claudePath := filepath.Join(root, "CLAUDE.md")
+
+		// 1. Missing standalone AGENTS.md and unconfigured CLAUDE.md.
+		mustWriteFile(t, claudePath, []byte("# Claude Rules\r\n\r\nUse go test.\r\n"), 0o644)
+		diags, err := DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
+		if err != nil {
+			t.Fatalf("DiagnoseTargets initial: %v", err)
+		}
+		if len(diags) != 2 {
+			t.Fatalf("expected 2 diagnostics, got %d", len(diags))
+		}
+		for _, d := range diags {
+			if d.Status != StatusMissing || d.ExpectedVer != TemplateVersion {
+				t.Fatalf("expected StatusMissing with ExpectedVer=%d, got %+v", TemplateVersion, d)
+			}
+		}
+
+		// 2. Install via Run -> both LF (AGENTS.md) and CRLF (CLAUDE.md) report StatusCurrent.
+		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
+			t.Fatalf("Run install: %v", err)
+		}
+		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
+		if err != nil {
+			t.Fatalf("DiagnoseTargets after Run: %v", err)
+		}
+		for _, d := range diags {
+			if d.Status != StatusCurrent || d.InstalledVer != TemplateVersion || !d.FileExists || !d.HasManagedBlock {
+				t.Fatalf("expected StatusCurrent after Run, got %+v", d)
+			}
+		}
+
+		// Verify CLAUDE.md retained CRLF line endings while still diagnosing as StatusCurrent.
+		if !bytes.Contains(mustReadFile(t, claudePath), []byte("\r\n")) {
+			t.Fatalf("expected CLAUDE.md to retain CRLF")
+		}
+
+		// 3. Legacy unversioned block reports StatusOutdated (v0 < v1) and upgrades cleanly via Run.
+		legacyAgents := strings.Join([]string{
+			MarkerStart,
+			"## Legacy git-by block",
+			"Old instructions",
+			MarkerEnd,
+			"",
+		}, "\n")
+		mustWriteFile(t, agentsPath, []byte(legacyAgents), 0o644)
+
+		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root, Agents: []string{"codex"}})
+		if err != nil {
+			t.Fatalf("DiagnoseTargets legacy: %v", err)
+		}
+		if len(diags) != 1 || diags[0].Status != StatusOutdated || diags[0].InstalledVer != 0 {
+			t.Fatalf("expected StatusOutdated InstalledVer=0 for legacy block, got %+v", diags)
+		}
+
+		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
+			t.Fatalf("Run upgrade legacy: %v", err)
+		}
+		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
+		if err != nil {
+			t.Fatalf("DiagnoseTargets after upgrade: %v", err)
+		}
+		if diags[0].Status != StatusCurrent || diags[0].InstalledVer != TemplateVersion {
+			t.Fatalf("expected legacy block upgraded to StatusCurrent, got %+v", diags[0])
+		}
+
+		// 4. Drifted content at current version reports StatusDrifted.
+		drifted := strings.Replace(string(mustReadFile(t, agentsPath)), "NEVER run plain `git commit`", "USER EDITED RULE", 1)
+		mustWriteFile(t, agentsPath, []byte(drifted), 0o644)
+
+		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
+		if err != nil {
+			t.Fatalf("DiagnoseTargets drifted: %v", err)
+		}
+		if diags[0].Status != StatusDrifted || diags[0].InstalledVer != TemplateVersion {
+			t.Fatalf("expected StatusDrifted with InstalledVer=%d, got %+v", TemplateVersion, diags[0])
+		}
+	})
+
+	t.Run("global_does_not_create_missing_dirs", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		mustMkdirAll(t, filepath.Join(home, ".claude"))
+
+		diags, err := DiagnoseTargets(Options{
+			Scope:             ScopeGlobal,
+			HomeDir:           home,
+			Agents:            []string{"claude", "codex"},
+			CreateMissingDirs: true,
+		})
+		if err != nil {
+			t.Fatalf("DiagnoseTargets global: %v", err)
+		}
+		if len(diags) != 2 {
+			t.Fatalf("expected 2 global diagnostics, got %d", len(diags))
+		}
+		if diags[0].Status != StatusMissing || diags[1].Status != StatusMissing {
+			t.Fatalf("expected both missing, got %+v", diags)
+		}
+		assertNotExists(t, filepath.Join(home, ".codex"))
+		assertNotExists(t, filepath.Join(home, ".claude", "rules"))
+	})
 }

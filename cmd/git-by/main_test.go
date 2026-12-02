@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -44,6 +45,9 @@ func ensureTestBinary(t *testing.T) string {
 		}
 		builtDir = dir
 		binName := "git-by"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
 		outPath := filepath.Join(dir, binName)
 		pkgDir, err := os.Getwd()
 		if err != nil {
@@ -121,8 +125,15 @@ func (e *testEnv) applyProcessEnv(extra map[string]string) func(string) (string,
 	origPath := os.Getenv("PATH")
 	newPath := e.binDir + string(os.PathListSeparator) + origPath
 
+	targetHome := e.homeDir
+	if h, ok := extra["HOME"]; ok && h != "" {
+		targetHome = h
+	}
+
 	e.t.Setenv("PATH", newPath)
 	e.t.Setenv("HOME", e.homeDir)
+	e.t.Setenv("USERPROFILE", targetHome)
+	e.t.Setenv("XDG_CONFIG_HOME", filepath.Join(targetHome, ".config"))
 	e.t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	e.t.Setenv("GIT_CONFIG_GLOBAL", e.globalCfg)
 	e.t.Setenv("GIT_CEILING_DIRECTORIES", e.rootDir)
@@ -1340,5 +1351,41 @@ func TestCommitAmendTrailerCleanupClearTrailersAndLookupEnv(t *testing.T) {
 	lookupAuthor := strings.TrimSpace(env.mustGit(repo, nil, "log", "-1", "--format=%an"))
 	if lookupAuthor != "Alice Lovelace by gpt-5" {
 		t.Fatalf("lookupEnv commit author = %q, want %q", lookupAuthor, "Alice Lovelace by gpt-5")
+	}
+}
+
+func TestHarnessHookAndSetupWithHooksDispatchHelp(t *testing.T) {
+	env := newTestRepo(t)
+	repo := env.repoDir
+
+	rootHelp := env.mustRunApp(repo, nil, "help")
+	if !strings.Contains(rootHelp, "harness-hook <harness>") {
+		t.Fatalf("root help missing harness-hook:\n%s", rootHelp)
+	}
+
+	topicHelp := env.mustRunApp(repo, nil, "help", "harness-hook")
+	if !strings.Contains(topicHelp, "git by harness-hook <harness>") {
+		t.Fatalf("help harness-hook missing usage:\n%s", topicHelp)
+	}
+
+	setupHelp := env.mustRunApp(repo, nil, "setup", "--help")
+	if !strings.Contains(setupHelp, "--with-hooks") {
+		t.Fatalf("setup --help missing --with-hooks:\n%s", setupHelp)
+	}
+
+	// Default setup without --with-hooks must NOT create native hook files.
+	env.mustRunApp(repo, nil, "setup", "--project", "--agent", "claude,cursor", "--yes")
+	for _, rel := range []string{".claude/settings.json", ".cursor/hooks.json"} {
+		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("default setup unexpectedly created %s", rel)
+		}
+	}
+
+	// Opt-in --with-hooks creates native hook configs cleanly.
+	env.mustRunApp(repo, nil, "setup", "--with-hooks", "--project", "--agent", "claude,cursor", "--yes")
+	for _, rel := range []string{".claude/settings.json", ".cursor/hooks.json"} {
+		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("setup --with-hooks missing %s: %v", rel, err)
+		}
 	}
 }

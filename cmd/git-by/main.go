@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -54,18 +55,32 @@ func (a *App) Run(args []string) int {
 		return a.cmdHelp(rest)
 	case "set":
 		return a.cmdSet(rest)
+	case "unset":
+		return a.cmdUnset(rest)
 	case "status":
 		return a.cmdStatus(rest)
 	case "clear":
 		return a.cmdClear(rest)
 	case "commit":
 		return a.cmdCommit(rest)
+	case "blame":
+		return a.cmdBlame(rest)
+	case "log":
+		return a.cmdLog(rest)
+	case "check":
+		return a.cmdCheck(rest)
+	case "doctor":
+		return a.cmdDoctor(rest)
 	case "setup":
 		return a.cmdSetup(rest)
 	case "hook":
 		return a.cmdHook(rest)
+	case "harness-hook":
+		return a.cmdHarnessHook(rest)
 	case "stats":
 		return a.cmdStats(rest)
+	case "completion":
+		return a.cmdCompletion(rest)
 	case "init-skill", "prompt":
 		return a.cmdInitSkill(rest)
 	default:
@@ -118,18 +133,32 @@ func (a *App) cmdHelp(args []string) int {
 	switch args[0] {
 	case "set":
 		a.printSetHelp(a.stdout)
+	case "unset":
+		a.printUnsetHelp(a.stdout)
 	case "status":
 		a.printStatusHelp(a.stdout)
 	case "clear":
 		a.printClearHelp(a.stdout)
 	case "commit":
 		a.printCommitHelp(a.stdout)
+	case "blame":
+		a.printBlameHelp(a.stdout)
+	case "log":
+		a.printLogHelp(a.stdout)
+	case "check":
+		a.printCheckHelp(a.stdout)
+	case "doctor":
+		a.printDoctorHelp(a.stdout)
 	case "setup":
 		a.printSetupHelp(a.stdout)
 	case "hook":
 		a.printHookHelp(a.stdout)
+	case "harness-hook":
+		a.printHarnessHookHelp(a.stdout)
 	case "stats":
 		a.printStatsHelp(a.stdout)
+	case "completion":
+		a.printCompletionHelp(a.stdout)
 	case "init-skill", "prompt":
 		a.printInitSkillHelp(a.stdout)
 	case "version":
@@ -141,6 +170,57 @@ func (a *App) cmdHelp(args []string) int {
 	return 0
 }
 
+func buildGitCmdEnv(lookup func(string) (string, bool)) []string {
+	env := append([]string(nil), os.Environ()...)
+	setEnv := func(key, val string) {
+		for i, entry := range env {
+			eq := strings.IndexByte(entry, '=')
+			if eq <= 0 {
+				continue
+			}
+			entryKey := entry[:eq]
+			match := entryKey == key
+			if runtime.GOOS == "windows" {
+				match = strings.EqualFold(entryKey, key)
+			}
+			if match {
+				env[i] = key + "=" + val
+				return
+			}
+		}
+		env = append(env, key+"="+val)
+	}
+
+	setEnv("GIT_TERMINAL_PROMPT", "0")
+	setEnv("LC_ALL", "C")
+	if lookup == nil {
+		return env
+	}
+	for _, key := range []string{
+		"HOME",
+		"USERPROFILE",
+		"XDG_CONFIG_HOME",
+		"GIT_CONFIG_GLOBAL",
+		"GIT_CONFIG_SYSTEM",
+		"GIT_CONFIG_NOSYSTEM",
+		"GIT_CONFIG",
+		"GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT",
+		"GIT_CEILING_DIRECTORIES",
+		"PATH",
+		"PATHEXT",
+		"GIT_AUTHOR_NAME",
+		"GIT_AUTHOR_EMAIL",
+		"GIT_COMMITTER_NAME",
+		"GIT_COMMITTER_EMAIL",
+	} {
+		if val, ok := lookup(key); ok {
+			setEnv(key, val)
+		}
+	}
+	return env
+}
+
 func (a *App) printRootHelp(w io.Writer) {
 	fmt.Fprint(w, `git-by — Multi-agent AI provenance for Git commits
 
@@ -149,14 +229,23 @@ Usage:
 
 Workflow Commands:
   set <role> <model> [flags]   Stage AI model provenance for the current worktree
+  unset <target> [flags]       Remove a staged role, harness, or tool from session
   status                       Preview staged roles, Git Author/Committer, and Trailers
   clear                        Clear staged AI provenance for the current worktree
   commit [flags] [git-flags]   Commit with AI Author & Trailers (passes native git flags)
 
+Query, Audit & Diagnostics:
+  blame [flags] [<rev>] <file> Annotate file lines with human vs AI provenance
+  log [filters] [git-flags]    Filter commit history by AI roles, harness, or tools
+  check [flags] [range]        Validate commits for provenance compliance & team policy
+  doctor [flags]               Check $PATH, hooks chaining, agent rules & session state
+
 Automation & Insights:
   setup [flags]                Auto-detect & configure AI coding agent provenance rules
   hook <install|uninstall>     Manage sense-free prepare-commit-msg & post-commit hooks
+  harness-hook <harness>       Deterministic runtime pre-commit hook for AI harnesses
   stats [flags]                Analyze Human vs AI provenance and generate SVG badges
+  completion <shell>           Generate shell completions (bash|zsh|fish|powershell)
   init-skill (alias: prompt)   Output copy-paste Markdown rules for AI coding agents
 
 Other Commands:
@@ -192,6 +281,25 @@ Flags:
 `)
 }
 
+func (a *App) printUnsetHelp(w io.Writer) {
+	fmt.Fprint(w, `Usage:
+  git by unset <role|harness|tools>
+  git by unset --tool <name>
+  git by unset tool <name>
+
+Removes a single staged role, harness, or verification tool from the current
+worktree session (by-session.json). Deletes by-session.json if no fields remain.
+
+Targets:
+  orchestrator (orch), planner (plan), implementer (impl, code),
+  reviewer (rev), committer (commit), harness, tools
+
+Flags:
+  --tool <name>   Remove a specific verification tool (repeatable or CSV)
+  -h, --help      Show this help
+`)
+}
+
 func (a *App) printStatusHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   git by status [--no-color]
@@ -222,8 +330,10 @@ git-by Flags (stripped before invoking git commit):
   --committer <model>              Override committer model
   --harness <name>                 Override harness (e.g. pi@1.0.0)
   --tool <tool>                    Append tool(s) used (repeatable)
+  --trailers-only                  Keep original Git Author untouched while writing trailers
   --clear-trailers                 Strip managed AI trailers and author attribution (useful with --amend)
 
+Set 'git config by.author off' to enable --trailers-only by default for a repo.
 All other flags (-m, -am, --amend, -S, --no-verify, --author, -- <paths>, etc.)
 are passed verbatim in order to 'git commit'. On success, clears by-session.json;
 on non-zero git/hook exit, preserves by-session.json and exits with the same code.
@@ -241,21 +351,6 @@ Installs or removes chain-safe prepare-commit-msg and post-commit hooks so nativ
 Flags:
   --global     Configure hooks in global core.hooksPath (~/.config/git/hooks)
   -h, --help   Show this help
-`)
-}
-
-func (a *App) printStatsHelp(w io.Writer) {
-	fmt.Fprint(w, `Usage:
-  git by stats [--since <date>] [--json] [--badge <output.svg>] [--theme <auto|dark|light>] [--top <n>]
-
-Flags:
-  --since <date>         Analyze commits since date/ref (passed to git log --since)
-  --json                 Output machine-readable JSON report
-  --badge <output.svg>   Write standalone adaptive SVG provenance card
-  --theme <mode>         SVG badge theme: auto (default), dark, or light
-  --top <n>              Number of top models per role leaderboard (default: 5)
-  --no-color             Disable ANSI colors in terminal dashboard
-  -h, --help             Show this help
 `)
 }
 

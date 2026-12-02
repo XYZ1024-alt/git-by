@@ -23,6 +23,7 @@ func (a *App) cmdSetup(args []string) int {
 		hasGlobal  bool
 		hasProject bool
 		rawAgents  []string
+		withHooks  bool
 		uninstall  bool
 		dryRun     bool
 		noColor    bool
@@ -39,6 +40,8 @@ func (a *App) cmdSetup(args []string) int {
 			hasGlobal = true
 		case tok == "--project":
 			hasProject = true
+		case tok == "--with-hooks" || tok == "--native-hooks":
+			withHooks = true
 		case tok == "--uninstall" || tok == "--remove":
 			uninstall = true
 		case tok == "--dry-run":
@@ -88,10 +91,11 @@ func (a *App) cmdSetup(args []string) int {
 	}
 
 	opts := setup.Options{
-		Scope:     setup.ScopeGlobal,
-		Agents:    agents,
-		Uninstall: uninstall,
-		DryRun:    dryRun,
+		Scope:       setup.ScopeGlobal,
+		Agents:      agents,
+		NativeHooks: withHooks,
+		Uninstall:   uninstall,
+		DryRun:      dryRun,
 	}
 
 	if hasProject {
@@ -121,6 +125,7 @@ func (a *App) cmdSetup(args []string) int {
 				return ""
 			}
 			opts.DSHHome = envTrim("DSH_HOME")
+			opts.XDGConfigHome = envTrim("XDG_CONFIG_HOME")
 			opts.PiAgentDir = envTrim("PI_CODING_AGENT_DIR")
 			opts.OmpAgentDir = envTrim("OMP_CODING_AGENT_DIR")
 			opts.CodexHome = envTrim("CODEX_HOME")
@@ -202,7 +207,7 @@ func (a *App) resolveHomeDir() (string, error) {
 
 func (a *App) printSetupHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  git by setup [--global | --project] [--agent <names>] [-y | --yes] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
+  git by setup [--global | --project] [--agent <names>] [--with-hooks] [-y | --yes] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
 
 Configures managed git-by provenance rules across AI coding agents. In an interactive
 terminal, opens a multi-select agent picker (Space to toggle, Enter to confirm) with
@@ -217,6 +222,7 @@ Flags:
                        omp, gemini, copilot, cline, roo, kilo, droid, amp, goose,
                        crush, kiro, continue, trae, augment, qwen, kimi,
                        codebuddy, junie, zed, aider, openhands, hermes
+  --with-hooks         Install/remove deterministic native harness hooks and extensions
   -y, --yes            Skip interactive picker and auto-configure detected targets
   --uninstall          Remove managed git-by rule blocks and delete standalone rule files
   --remove             Alias for --uninstall

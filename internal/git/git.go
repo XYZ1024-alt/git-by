@@ -79,8 +79,9 @@ type CommitRequest struct {
 
 // HookScope configures where git-by hooks are installed or uninstalled.
 type HookScope struct {
-	Global bool
-	BinCmd string // defaults to "git-by" if empty
+	Global    bool
+	BinCmd    string                      // defaults to "git-by" if empty
+	LookupEnv func(string) (string, bool) // optional; nil falls back to os.LookupEnv
 }
 
 // Discover resolves Git repository and worktree paths starting at dir.
@@ -156,7 +157,7 @@ func (r *Repo) UserIdentity() (Identity, error) {
 		return Identity{}, errors.New("git: nil or uninitialized Repo")
 	}
 
-	name, err := gitConfigGet(r.WorkDir, false, "user.name")
+	name, err := r.ConfigGet(false, "user.name")
 	if err != nil {
 		return Identity{}, err
 	}
@@ -166,7 +167,7 @@ func (r *Repo) UserIdentity() (Identity, error) {
 		}
 	}
 
-	email, err := gitConfigGet(r.WorkDir, false, "user.email")
+	email, err := r.ConfigGet(false, "user.email")
 	if err != nil {
 		return Identity{}, err
 	}
@@ -213,7 +214,7 @@ func (r *Repo) EffectiveHooksDir() (string, error) {
 		return "", errors.New("git: nil or uninitialized Repo")
 	}
 
-	hooksPath, err := gitConfigGet(r.WorkDir, false, "core.hooksPath")
+	hooksPath, err := r.ConfigGet(false, "core.hooksPath")
 	if err != nil {
 		return "", err
 	}
@@ -353,7 +354,7 @@ func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 	cmd.Stdout = req.Stdout
 	cmd.Stderr = req.Stderr
 
-	env := append([]string(nil), os.Environ()...)
+	env := gitEnv(r.LookupEnv)
 	env = upsertEnv(env, "GIT_BY_ACTIVE", "1")
 	if req.AuthorName != "" {
 		env = upsertEnv(env, "GIT_AUTHOR_NAME", req.AuthorName)
@@ -382,7 +383,7 @@ func InstallHooks(dir string, opts HookScope) (hooksDir string, err error) {
 		binCmd = "git-by"
 	}
 
-	hooksDir, err = resolveHookScopeDir(dir, opts.Global, true)
+	hooksDir, err = resolveHookScopeDir(dir, opts.Global, true, opts.LookupEnv)
 	if err != nil {
 		return "", err
 	}
@@ -428,7 +429,7 @@ func InstallHooks(dir string, opts HookScope) (hooksDir string, err error) {
 
 // UninstallHooks removes git-by managed hooks and restores any preserved .git-by-orig hooks.
 func UninstallHooks(dir string, opts HookScope) (hooksDir string, err error) {
-	hooksDir, err = resolveHookScopeDir(dir, opts.Global, false)
+	hooksDir, err = resolveHookScopeDir(dir, opts.Global, false, opts.LookupEnv)
 	if err != nil {
 		return "", err
 	}
@@ -469,18 +470,19 @@ func UninstallHooks(dir string, opts HookScope) (hooksDir string, err error) {
 	return hooksDir, nil
 }
 
-func resolveHookScopeDir(dir string, global bool, configureIfUnset bool) (string, error) {
+func resolveHookScopeDir(dir string, global bool, configureIfUnset bool, lookup func(string) (string, bool)) (string, error) {
 	if !global {
 		repo, err := Discover(dir)
 		if err != nil {
 			return "", err
 		}
+		repo.LookupEnv = lookup
 		return repo.EffectiveHooksDir()
 	}
 
-	home, err := os.UserHomeDir()
+	home, err := resolveHomeDir(lookup)
 	if err != nil {
-		return "", fmt.Errorf("determine user home directory: %w", err)
+		return "", err
 	}
 
 	var cmdDir string
@@ -490,7 +492,7 @@ func resolveHookScopeDir(dir string, global bool, configureIfUnset bool) (string
 		}
 	}
 
-	configured, err := gitConfigGet(cmdDir, true, "core.hooksPath")
+	configured, err := gitConfigGetWithEnv(cmdDir, true, "core.hooksPath", lookup)
 	if err != nil {
 		return "", err
 	}
@@ -510,7 +512,7 @@ func resolveHookScopeDir(dir string, global bool, configureIfUnset bool) (string
 		if err := os.MkdirAll(defaultGlobalHooks, 0o755); err != nil {
 			return "", fmt.Errorf("create global hooks dir %q: %w", defaultGlobalHooks, err)
 		}
-		if _, err := runGit(cmdDir, "config", "--global", "core.hooksPath", defaultGlobalHooks); err != nil {
+		if _, err := runGitWithEnv(cmdDir, lookup, "config", "--global", "core.hooksPath", defaultGlobalHooks); err != nil {
 			return "", fmt.Errorf("configure global core.hooksPath: %w", err)
 		}
 	}
@@ -518,10 +520,15 @@ func resolveHookScopeDir(dir string, global bool, configureIfUnset bool) (string
 }
 
 func runGit(dir string, args ...string) (string, error) {
+	return runGitWithEnv(dir, nil, args...)
+}
+
+func runGitWithEnv(dir string, lookup func(string) (string, bool), args ...string) (string, error) {
 	cmd := exec.Command("git", args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	cmd.Env = gitEnv(lookup)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -536,33 +543,57 @@ func runGit(dir string, args ...string) (string, error) {
 }
 
 func gitConfigGet(dir string, global bool, key string) (string, error) {
+	val, _, err := gitConfigGetWithEnvRaw(dir, global, key, nil)
+	return val, err
+}
+
+func gitConfigGetWithEnv(dir string, global bool, key string, lookup func(string) (string, bool)) (string, error) {
+	val, _, err := gitConfigGetWithEnvRaw(dir, global, key, lookup)
+	return val, err
+}
+
+func gitConfigGetWithEnvRaw(dir string, global bool, key string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
 	args := make([]string, 0, 4)
 	args = append(args, "config")
 	if global {
 		args = append(args, "--global")
 	}
 	args = append(args, "--get", key)
+	return runGitConfigGet(dir, args, lookup)
+}
 
+func gitConfigGetBoolWithEnvRaw(dir string, global bool, key string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
+	args := make([]string, 0, 5)
+	args = append(args, "config")
+	if global {
+		args = append(args, "--global")
+	}
+	args = append(args, "--bool", "--get", key)
+	return runGitConfigGet(dir, args, lookup)
+}
+
+func runGitConfigGet(dir string, args []string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
 	cmd := exec.Command("git", args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	cmd.Env = gitEnv(lookup)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if err == nil {
-		return strings.TrimRight(stdout.String(), "\r\n"), nil
+	runErr := cmd.Run()
+	if runErr == nil {
+		return strings.TrimRight(stdout.String(), "\r\n"), true, nil
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return "", nil
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 {
+		return "", false, nil
 	}
 	errMsg := strings.TrimSpace(stderr.String())
 	if errMsg != "" {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, errMsg)
+		return "", false, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), runErr, errMsg)
 	}
-	return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	return "", false, fmt.Errorf("git %s: %w", strings.Join(args, " "), runErr)
 }
 
 func resolveFromDir(baseDir, p string) string {
@@ -591,23 +622,32 @@ func resolveMsgFilePath(workDir, msgFile string) (string, error) {
 	return filepath.Abs(msgFile)
 }
 
-func expandHomeWithLookup(p string, lookup func(string) (string, bool)) (string, error) {
-	if p != "~" && !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, `~\`) {
-		return p, nil
+func resolveHomeDir(lookup func(string) (string, bool)) (string, error) {
+	if lookup == nil {
+		lookup = os.LookupEnv
 	}
-	if lookup != nil {
-		if runtime.GOOS == "windows" {
-			if home, ok := lookup("USERPROFILE"); ok && home != "" {
-				return expandHomeWithBase(p, home)
-			}
-		}
-		if home, ok := lookup("HOME"); ok && home != "" {
-			return expandHomeWithBase(p, home)
+	if home, ok := lookup("HOME"); ok && strings.TrimSpace(home) != "" {
+		return strings.TrimSpace(home), nil
+	}
+	if runtime.GOOS == "windows" {
+		if home, ok := lookup("USERPROFILE"); ok && strings.TrimSpace(home) != "" {
+			return strings.TrimSpace(home), nil
 		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("determine user home directory: %w", err)
+	}
+	return home, nil
+}
+
+func expandHomeWithLookup(p string, lookup func(string) (string, bool)) (string, error) {
+	if p != "~" && !strings.HasPrefix(p, "~/") && !strings.HasPrefix(p, `~\`) {
+		return p, nil
+	}
+	home, err := resolveHomeDir(lookup)
+	if err != nil {
+		return "", err
 	}
 	return expandHomeWithBase(p, home)
 }
@@ -967,22 +1007,62 @@ func formatBinCmd(binCmd string) string {
 	return binCmd
 }
 
+var lookupForwardedEnvKeys = []string{
+	"HOME",
+	"USERPROFILE",
+	"XDG_CONFIG_HOME",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_NOSYSTEM",
+	"GIT_CONFIG",
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_COUNT",
+	"PATH",
+	"PATHEXT",
+	"GIT_AUTHOR_NAME",
+	"GIT_AUTHOR_EMAIL",
+	"GIT_COMMITTER_NAME",
+	"GIT_COMMITTER_EMAIL",
+}
+
+func gitEnv(lookup func(string) (string, bool)) []string {
+	env := append([]string(nil), os.Environ()...)
+	env = upsertEnv(env, "GIT_TERMINAL_PROMPT", "0")
+	env = upsertEnv(env, "LC_ALL", "C")
+	if lookup == nil {
+		return env
+	}
+	for _, key := range lookupForwardedEnvKeys {
+		if val, ok := lookup(key); ok {
+			env = upsertEnv(env, key, val)
+		}
+	}
+	return env
+}
+
 func upsertEnv(env []string, key, val string) []string {
-	prefix := key + "="
 	out := make([]string, 0, len(env)+1)
 	replaced := false
 	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			if !replaced {
-				out = append(out, prefix+val)
-				replaced = true
+		eq := strings.IndexByte(entry, '=')
+		if eq > 0 {
+			entryKey := entry[:eq]
+			match := entryKey == key
+			if runtime.GOOS == "windows" {
+				match = strings.EqualFold(entryKey, key)
 			}
-			continue
+			if match {
+				if !replaced {
+					out = append(out, key+"="+val)
+					replaced = true
+				}
+				continue
+			}
 		}
 		out = append(out, entry)
 	}
 	if !replaced {
-		out = append(out, prefix+val)
+		out = append(out, key+"="+val)
 	}
 	return out
 }

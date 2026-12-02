@@ -782,23 +782,27 @@ func TestCollect_StreamingLargeHistoryConsistency(t *testing.T) {
 		}
 
 		assertLeaderboard("Implementers", rep.Implementers, []ModelCount{
-			{Model: "anthropic/claude-sonnet-4", Commits: 7, Percent: 53.85},
-			{Model: "google/gemini-2.5-pro", Commits: 6, Percent: 46.15},
+			{Model: "anthropic/claude-sonnet-4", Commits: 7, Percent: 53.85, Additions: 24, Deletions: 1, Lines: 25, LinesPercent: 55.56},
+			{Model: "google/gemini-2.5-pro", Commits: 6, Percent: 46.15, Additions: 24, Deletions: 1, Lines: 25, LinesPercent: 55.56},
 		})
 		assertLeaderboard("Planners", rep.Planners, []ModelCount{
-			{Model: "openai/o3", Commits: 7, Percent: 53.85},
+			{Model: "openai/o3", Commits: 7, Percent: 53.85, Additions: 24, Deletions: 1, Lines: 25, LinesPercent: 55.56},
 		})
 		assertLeaderboard("Orchestrators", rep.Orchestrators, []ModelCount{
-			{Model: "anthropic/claude-opus-4", Commits: 1, Percent: 7.69},
+			{Model: "anthropic/claude-opus-4", Commits: 1, Percent: 7.69, Additions: 4, Deletions: 1, Lines: 5, LinesPercent: 11.11},
 		})
 		assertLeaderboard("Reviewers", rep.Reviewers, []ModelCount{
-			{Model: "openai/gpt-4.1", Commits: 2, Percent: 15.38},
+			{Model: "openai/gpt-4.1", Commits: 2, Percent: 15.38, Additions: 4, Deletions: 1, Lines: 5, LinesPercent: 11.11},
 		})
 		assertLeaderboard("Committers", rep.Committers, []ModelCount{
-			{Model: "google/gemini-2.5-flash", Commits: 1, Percent: 7.69},
+			{Model: "google/gemini-2.5-flash", Commits: 1, Percent: 7.69, Additions: 4, Deletions: 1, Lines: 5, LinesPercent: 11.11},
 		})
 		assertLeaderboard("Harnesses", rep.Harnesses, []ModelCount{
-			{Model: "pi@1.0.0", Commits: 8, Percent: 61.54},
+			{Model: "pi@1.0.0", Commits: 8, Percent: 61.54, Additions: 24, Deletions: 1, Lines: 25, LinesPercent: 55.56},
+			{Model: "cursor", Commits: 5, Percent: 38.46, Additions: 20, Deletions: 0, Lines: 20, LinesPercent: 44.44},
+		})
+		assertLeaderboard("Tools", rep.Tools, []ModelCount{
+			{Model: "go-test", Commits: 6, Percent: 46.15, Additions: 24, Deletions: 1, Lines: 25, LinesPercent: 55.56},
 		})
 
 		// Verify --since matching no commits returns zero report with nil error.

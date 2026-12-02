@@ -150,7 +150,36 @@ func RenderBadgeSVGWithTheme(r *Report, theme BadgeTheme) ([]byte, error) {
 	maxRows := maxInt(1, maxInt(len(implRows), len(planRows)))
 	modelCardH := 44 + maxRows*rowStepY + 10
 	harnessY := section2TopY + modelCardH + 12
-	footerY := harnessY + harnessH + 26
+	curY := harnessY + harnessH
+
+	toolsY := 0
+	const toolsH = 40
+	if len(norm.Tools) > 0 {
+		toolsY = curY + 12
+		curY = toolsY + toolsH
+	}
+
+	trendY := 0
+	const trendH = 116
+	if len(norm.Trends) > 0 {
+		trendY = curY + 12
+		curY = trendY + trendH
+	}
+
+	reposY := 0
+	reposH := 0
+	var displayRepos []RepoSummary
+	if len(norm.Repos) > 0 {
+		displayRepos = norm.Repos
+		if len(displayRepos) > 6 {
+			displayRepos = displayRepos[:6]
+		}
+		reposY = curY + 12
+		reposH = 44 + len(displayRepos)*24 + 8
+		curY = reposY + reposH
+	}
+
+	footerY := curY + 26
 	cardHeight := footerY + 18
 	outerInnerH := cardHeight - 2
 
@@ -160,7 +189,7 @@ func RenderBadgeSVGWithTheme(r *Report, theme BadgeTheme) ([]byte, error) {
 	titleEsc := xmlEscape(fmt.Sprintf("%s — AI Provenance Analytics", norm.RepoName))
 	descEsc := xmlEscape(fmt.Sprintf(
 		"AI provenance report for %s: %d commits (AI %.1f%%, Human %.1f%%), %d LOC changed.",
-		norm.RepoName, norm.TotalCommits, norm.AI.CommitPercent, norm.Human.CommitPercent, norm.TotalLines,
+		norm.RepoName, norm.TotalCommits, safeFloat(norm.AI.CommitPercent), safeFloat(norm.Human.CommitPercent), norm.TotalLines,
 	))
 
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
@@ -236,7 +265,14 @@ func RenderBadgeSVGWithTheme(r *Report, theme BadgeTheme) ([]byte, error) {
 	}
 	headerMeta := fmt.Sprintf("%s Commits · %s LOC · Kernel Assisted-by Spec",
 		formatInt(norm.TotalCommits), formatInt(norm.TotalLines))
-	if norm.Since != "" {
+	switch {
+	case len(norm.Repos) > 0:
+		headerMeta = fmt.Sprintf("%s Commits · %s LOC · %d Repos",
+			formatInt(norm.TotalCommits), formatInt(norm.TotalLines), len(norm.Repos))
+	case norm.RevRange != "":
+		headerMeta = fmt.Sprintf("%s Commits · %s LOC · %s",
+			formatInt(norm.TotalCommits), formatInt(norm.TotalLines), truncateRunes(norm.RevRange, 22))
+	case norm.Since != "":
 		headerMeta = fmt.Sprintf("%s Commits · %s LOC · Since %s",
 			formatInt(norm.TotalCommits), formatInt(norm.TotalLines), truncateRunes(norm.Since, 18))
 	}
@@ -253,8 +289,8 @@ func RenderBadgeSVGWithTheme(r *Report, theme BadgeTheme) ([]byte, error) {
 `)
 
 	// Commit Ratio Row
-	aiCommitLegend := fmt.Sprintf("AI-Assisted: %s (%.1f%%)", formatInt(norm.AI.Commits), norm.AI.CommitPercent)
-	humanCommitLegend := fmt.Sprintf("Human Solo: %s (%.1f%%)", formatInt(norm.Human.Commits), norm.Human.CommitPercent)
+	aiCommitLegend := fmt.Sprintf("AI-Assisted: %s (%.1f%%)", formatInt(norm.AI.Commits), safeFloat(norm.AI.CommitPercent))
+	humanCommitLegend := fmt.Sprintf("Human Solo: %s (%.1f%%)", formatInt(norm.Human.Commits), safeFloat(norm.Human.CommitPercent))
 	b.WriteString(`  <text x="36" y="105" class="sans sec-label">COMMITS</text>` + "\n")
 	b.WriteString(`  <circle cx="110" cy="101" r="4" class="dot-blue"/>` + "\n")
 	fmt.Fprintf(&b, `  <text x="120" y="105" class="mono model-name">%s</text>`+"\n", xmlEscape(aiCommitLegend))
@@ -263,8 +299,8 @@ func RenderBadgeSVGWithTheme(r *Report, theme BadgeTheme) ([]byte, error) {
 	writeRatioBar(&b, 36, 114, 768, 10, "commit-bar-clip", "ai-commit-grad", norm.TotalCommits > 0, norm.AI.Commits, norm.Human.Commits, norm.AI.CommitPercent)
 
 	// LOC Ratio Row
-	aiLOCLegend := fmt.Sprintf("AI: +%s / -%s (%.1f%%)", formatInt(norm.AI.Additions), formatInt(norm.AI.Deletions), norm.AI.LinesPercent)
-	humanLOCLegend := fmt.Sprintf("Human: +%s / -%s (%.1f%%)", formatInt(norm.Human.Additions), formatInt(norm.Human.Deletions), norm.Human.LinesPercent)
+	aiLOCLegend := fmt.Sprintf("AI: +%s / -%s (%.1f%%)", formatInt(norm.AI.Additions), formatInt(norm.AI.Deletions), safeFloat(norm.AI.LinesPercent))
+	humanLOCLegend := fmt.Sprintf("Human: +%s / -%s (%.1f%%)", formatInt(norm.Human.Additions), formatInt(norm.Human.Deletions), safeFloat(norm.Human.LinesPercent))
 	b.WriteString(`  <text x="36" y="151" class="sans sec-label">LOC CHANGED</text>` + "\n")
 	b.WriteString(`  <circle cx="136" cy="147" r="4" class="dot-purple"/>` + "\n")
 	fmt.Fprintf(&b, `  <text x="146" y="151" class="mono model-name">%s</text>`+"\n", xmlEscape(aiLOCLegend))
@@ -289,6 +325,25 @@ func RenderBadgeSVGWithTheme(r *Report, theme BadgeTheme) ([]byte, error) {
 		fmt.Fprintf(&b, `  <text x="128" y="%d" class="sans empty-note">none recorded</text>`+"\n", harnessTextY)
 	}
 	fmt.Fprintf(&b, `  <text x="804" y="%d" text-anchor="end" class="mono sec-tag">X-Agent-Harness</text>`+"\n", harnessTextY)
+
+	if len(norm.Tools) > 0 {
+		toolsTextY := toolsY + 24
+		fmt.Fprintf(&b, `
+  <!-- Section 4: Verification Tools Bar -->
+  <rect x="20" y="%d" width="800" height="%d" rx="8" class="panel-card"/>
+  <text x="36" y="%d" class="sans sec-label">TOOLS</text>
+  <text x="128" y="%d" class="mono model-name">%s</text>
+  <text x="804" y="%d" text-anchor="end" class="mono sec-tag">Assisted-by [tool]</text>
+`, toolsY, toolsH, toolsTextY, toolsTextY, xmlEscape(formatToolsSummary(norm.Tools)), toolsTextY)
+	}
+
+	if len(norm.Trends) > 0 {
+		writeTrendSVGSection(&b, trendY, trendH, norm.TrendGranularity, norm.Trends)
+	}
+
+	if len(displayRepos) > 0 {
+		writeReposSVGSection(&b, reposY, reposH, displayRepos, len(norm.Repos))
+	}
 
 	// Bottom Footer
 	fmt.Fprintf(&b, `
@@ -366,6 +421,12 @@ func writeSVGThemeStyle(b *bytes.Buffer, theme BadgeTheme) {
     .model-stat { fill: var(--text-muted); font-size: 11.5px; }
     .empty-note { fill: var(--text-empty); font-size: 11.5px; font-style: italic; }
     .foot { fill: var(--text-muted); font-size: 11.5px; }
+    .trend-grid { stroke: var(--divider); stroke-width: 1; stroke-dasharray: 3 3; }
+    .trend-axis { fill: var(--text-muted); font-size: 10px; }
+    .trend-area { fill: var(--accent-blue); fill-opacity: 0.16; }
+    .trend-line { fill: none; stroke: var(--accent-blue); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+    .trend-dot { fill: var(--accent-blue); stroke: var(--bg-panel); stroke-width: 1.5; }
+    .repo-bar { fill: var(--accent-purple); }
   </style>
 `)
 }
@@ -377,6 +438,7 @@ func writeRatioBar(b *bytes.Buffer, x, y, width, height int, clipID, aiGradID st
 		b.WriteString("  </g>\n")
 		return
 	}
+	aiPercent = safeFloat(aiPercent)
 	if aiPercent < 0 {
 		aiPercent = 0
 	}
@@ -443,12 +505,13 @@ func writeModelCard(b *bytes.Buffer, colX, cardTop, cardW, cardH int, heading, t
 			displayModel = strings.TrimSpace(row.Model)
 		}
 		displayModel = truncateRunes(displayModel, 20)
-		stat := fmt.Sprintf("%s (%.1f%%)", formatInt(row.Commits), row.Percent)
+		rowPct := safeFloat(row.Percent)
+		stat := fmt.Sprintf("%s (%.1f%%)", formatInt(row.Commits), rowPct)
 
 		fmt.Fprintf(b, `  <text x="%d" y="%d" class="mono model-name">%s</text>`+"\n", colX+16, rowY, xmlEscape(displayModel))
 		fmt.Fprintf(b, `  <rect x="%d" y="%d" width="%d" height="8" rx="4" class="track"/>`+"\n", colX+168, barY, barW)
 
-		pct := row.Percent
+		pct := rowPct
 		if pct < 0 {
 			pct = 0
 		}
@@ -506,6 +569,315 @@ func formatHarnessesSummary(harnesses []ModelCount) string {
 	return truncateRunes(strings.Join(names, " · "), 66)
 }
 
+func formatToolsSummary(tools []ModelCount) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	seen := make(map[string]struct{}, len(tools))
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		name := strings.TrimSpace(t.Model)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return truncateRunes(strings.Join(names, " · "), 66)
+}
+
+func writeTrendSVGSection(b *bytes.Buffer, topY, height int, gran string, trends []TrendBucket) {
+	if len(trends) == 0 {
+		return
+	}
+	granLabel := "Periods"
+	switch gran {
+	case "week":
+		granLabel = "Weekly"
+	case "month":
+		granLabel = "Monthly"
+	}
+	tag := fmt.Sprintf("%s · %d buckets", granLabel, len(trends))
+
+	fmt.Fprintf(b, `
+  <!-- Trend Visualization -->
+  <rect x="20" y="%d" width="800" height="%d" rx="8" class="panel-card"/>
+  <text x="36" y="%d" class="sans sec-head">AI RATIO TREND</text>
+  <text x="804" y="%d" text-anchor="end" class="mono sec-tag">%s</text>
+  <line x1="20" y1="%d" x2="820" y2="%d" class="inner-divider"/>
+`, topY, height, topY+23, topY+23, xmlEscape(tag), topY+34, topY+34)
+
+	const (
+		plotX = 64.0
+		plotW = 736.0
+		plotH = 50.0
+	)
+	plotTop := float64(topY + 42)
+	plotBottom := plotTop + plotH
+	plotMid := plotTop + plotH/2.0
+
+	fmt.Fprintf(b, `  <line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="trend-grid"/>`+"\n", plotX, plotTop, plotX+plotW, plotTop)
+	fmt.Fprintf(b, `  <line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="trend-grid"/>`+"\n", plotX, plotMid, plotX+plotW, plotMid)
+	fmt.Fprintf(b, `  <line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" class="trend-grid"/>`+"\n", plotX, plotBottom, plotX+plotW, plotBottom)
+	fmt.Fprintf(b, `  <text x="58" y="%.1f" text-anchor="end" class="mono trend-axis">100%%</text>`+"\n", plotTop+3)
+	fmt.Fprintf(b, `  <text x="58" y="%.1f" text-anchor="end" class="mono trend-axis">50%%</text>`+"\n", plotMid+3)
+	fmt.Fprintf(b, `  <text x="58" y="%.1f" text-anchor="end" class="mono trend-axis">0%%</text>`+"\n", plotBottom+3)
+
+	clampPct := func(v float64) float64 {
+		v = safeFloat(v)
+		if v < 0 {
+			return 0
+		}
+		if v > 100 {
+			return 100
+		}
+		return v
+	}
+
+	if len(trends) == 1 {
+		pct := clampPct(trends[0].AICommitPercent)
+		y := plotBottom - (pct/100.0)*plotH
+		cx := plotX + plotW/2.0
+		fmt.Fprintf(b, `  <path d="M %.2f,%.2f L %.2f,%.2f L %.2f,%.2f L %.2f,%.2f Z" class="trend-area"/>`+"\n",
+			plotX, y, plotX+plotW, y, plotX+plotW, plotBottom, plotX, plotBottom)
+		fmt.Fprintf(b, `  <polyline points="%.2f,%.2f %.2f,%.2f" class="trend-line"/>`+"\n",
+			plotX, y, plotX+plotW, y)
+		fmt.Fprintf(b, `  <circle cx="%.2f" cy="%.2f" r="3.5" class="trend-dot"/>`+"\n", cx, y)
+		label := fmt.Sprintf("%s (%.1f%%)", trends[0].Period, pct)
+		fmt.Fprintf(b, `  <text x="%.2f" y="%.1f" text-anchor="middle" class="mono trend-axis">%s</text>`+"\n",
+			cx, plotBottom+16, xmlEscape(label))
+		return
+	}
+
+	type pt struct{ x, y float64 }
+	pts := make([]pt, len(trends))
+	for i, tb := range trends {
+		pct := clampPct(tb.AICommitPercent)
+		x := plotX + (float64(i)/float64(len(trends)-1))*plotW
+		y := plotBottom - (pct/100.0)*plotH
+		pts[i] = pt{x: x, y: y}
+	}
+
+	var areaPath strings.Builder
+	var linePts strings.Builder
+	for i, p := range pts {
+		if i == 0 {
+			fmt.Fprintf(&areaPath, "M %.2f,%.2f", p.x, p.y)
+		} else {
+			fmt.Fprintf(&areaPath, " L %.2f,%.2f", p.x, p.y)
+			linePts.WriteByte(' ')
+		}
+		fmt.Fprintf(&linePts, "%.2f,%.2f", p.x, p.y)
+	}
+	fmt.Fprintf(&areaPath, " L %.2f,%.2f L %.2f,%.2f Z", pts[len(pts)-1].x, plotBottom, pts[0].x, plotBottom)
+
+	fmt.Fprintf(b, `  <path d="%s" class="trend-area"/>`+"\n", areaPath.String())
+	fmt.Fprintf(b, `  <polyline points="%s" class="trend-line"/>`+"\n", linePts.String())
+	if len(pts) <= 24 {
+		for _, p := range pts {
+			fmt.Fprintf(b, `  <circle cx="%.2f" cy="%.2f" r="3" class="trend-dot"/>`+"\n", p.x, p.y)
+		}
+	}
+
+	labelY := plotBottom + 16
+	fmt.Fprintf(b, `  <text x="%.2f" y="%.1f" class="mono trend-axis">%s</text>`+"\n",
+		plotX, labelY, xmlEscape(trends[0].Period))
+	if len(trends) >= 3 {
+		mid := len(trends) / 2
+		fmt.Fprintf(b, `  <text x="%.2f" y="%.1f" text-anchor="middle" class="mono trend-axis">%s</text>`+"\n",
+			pts[mid].x, labelY, xmlEscape(trends[mid].Period))
+	}
+	fmt.Fprintf(b, `  <text x="%.2f" y="%.1f" text-anchor="end" class="mono trend-axis">%s</text>`+"\n",
+		plotX+plotW, labelY, xmlEscape(trends[len(trends)-1].Period))
+}
+
+func writeReposSVGSection(b *bytes.Buffer, topY, height int, displayRepos []RepoSummary, totalRepos int) {
+	tag := fmt.Sprintf("%d repositories", totalRepos)
+	if totalRepos > len(displayRepos) {
+		tag = fmt.Sprintf("top %d of %d repositories", len(displayRepos), totalRepos)
+	}
+	fmt.Fprintf(b, `
+  <!-- Multi-Repo Breakdown -->
+  <rect x="20" y="%d" width="800" height="%d" rx="8" class="panel-card"/>
+  <text x="36" y="%d" class="sans sec-head">REPOSITORIES</text>
+  <text x="804" y="%d" text-anchor="end" class="mono sec-tag">%s</text>
+  <line x1="20" y1="%d" x2="820" y2="%d" class="inner-divider"/>
+`, topY, height, topY+23, topY+23, xmlEscape(tag), topY+34, topY+34)
+
+	const barW = 240
+	for i, repo := range displayRepos {
+		rowY := topY + 54 + i*24
+		barY := rowY - 8
+		name := truncateRunes(repo.RepoName, 26)
+		pct := safeFloat(repo.AICommitPercent)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		fillW := float64(barW) * (pct / 100.0)
+		if pct > 0 && fillW < 4 {
+			fillW = 4
+		}
+		if fillW > float64(barW) {
+			fillW = float64(barW)
+		}
+		stat := fmt.Sprintf("%s/%s commits (%.1f%%) · %s LOC",
+			formatInt(repo.AICommits), formatInt(repo.TotalCommits), pct, formatInt(repo.TotalLines))
+
+		fmt.Fprintf(b, `  <text x="36" y="%d" class="mono model-name">%s</text>`+"\n", rowY, xmlEscape(name))
+		fmt.Fprintf(b, `  <rect x="250" y="%d" width="%d" height="8" rx="4" class="track"/>`+"\n", barY, barW)
+		if fillW > 0 {
+			fmt.Fprintf(b, `  <rect x="250" y="%d" width="%.2f" height="8" rx="4" class="repo-bar"/>`+"\n", barY, math.Round(fillW*100)/100)
+		}
+		fmt.Fprintf(b, `  <text x="804" y="%d" text-anchor="end" class="mono model-stat">%s</text>`+"\n", rowY, xmlEscape(stat))
+	}
+}
+
+// ShieldsStyle selects the visual style for compact Shields.io badges.
+type ShieldsStyle string
+
+const (
+	ShieldsFlat       ShieldsStyle = "flat"
+	ShieldsFlatSquare ShieldsStyle = "flat-square"
+)
+
+// ParseShieldsStyle parses "flat" or "flat-square" (empty defaults to ShieldsFlat).
+func ParseShieldsStyle(s string) (ShieldsStyle, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", string(ShieldsFlat):
+		return ShieldsFlat, nil
+	case string(ShieldsFlatSquare):
+		return ShieldsFlatSquare, nil
+	default:
+		return "", fmt.Errorf("invalid shields style %q (expected flat or flat-square)", s)
+	}
+}
+
+// ShieldsOptions configures compact single-line Shields.io SVG badge rendering.
+type ShieldsOptions struct {
+	Label string       // default "AI Provenance"
+	Style ShieldsStyle // "flat" (default) or "flat-square"
+	Theme BadgeTheme   // optional
+}
+
+// RenderShieldsSVG renders r as a compact 20px-high Shields.io-style single-line SVG badge.
+func RenderShieldsSVG(r *Report, opts ShieldsOptions) ([]byte, error) {
+	style, err := ParseShieldsStyle(string(opts.Style))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseBadgeTheme(string(opts.Theme)); err != nil {
+		return nil, err
+	}
+
+	norm := normalizeReport(r)
+	label := strings.TrimSpace(opts.Label)
+	if label == "" {
+		label = "AI Provenance"
+	}
+
+	pct := safeFloat(norm.AI.CommitPercent)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+
+	valText := fmt.Sprintf("%.1f%% AI (%s/%s)", pct, formatInt(norm.AI.Commits), formatInt(norm.TotalCommits))
+	if norm.TotalCommits == 0 {
+		valText = "0.0% AI (0)"
+	}
+
+	rightColor := "#9f9f9f"
+	if norm.TotalCommits > 0 {
+		switch {
+		case pct >= 50:
+			rightColor = "#007ec6"
+		case pct >= 20:
+			rightColor = "#4c1"
+		default:
+			rightColor = "#dfb317"
+		}
+	}
+
+	leftW := maxInt(56, utf8.RuneCountInString(label)*7+16)
+	rightW := maxInt(64, utf8.RuneCountInString(valText)*7+16)
+	totalW := leftW + rightW
+	const badgeH = 20
+
+	ariaLabel := label + ": " + valText
+	ariaEsc := xmlEscape(ariaLabel)
+	titleEsc := xmlEscape(norm.RepoName + " — " + ariaLabel)
+	labelEsc := xmlEscape(label)
+	valEsc := xmlEscape(valText)
+
+	var b bytes.Buffer
+	b.Grow(1536)
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d" role="img" aria-label="%s">`+"\n",
+		totalW, badgeH, totalW, badgeH, ariaEsc)
+	fmt.Fprintf(&b, `  <title>%s</title>`+"\n", titleEsc)
+
+	if style == ShieldsFlat {
+		fmt.Fprintf(&b, `  <linearGradient id="s" x2="0" y2="100%%">
+    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+    <stop offset="1" stop-opacity=".1"/>
+  </linearGradient>
+  <clipPath id="r">
+    <rect width="%d" height="%d" rx="3" fill="#fff"/>
+  </clipPath>
+  <g clip-path="url(#r)">
+    <rect width="%d" height="%d" fill="#555"/>
+    <rect x="%d" width="%d" height="%d" fill="%s"/>
+    <rect width="%d" height="%d" fill="url(#s)"/>
+  </g>
+`, totalW, badgeH, leftW, badgeH, leftW, rightW, badgeH, rightColor, totalW, badgeH)
+	} else {
+		fmt.Fprintf(&b, `  <g shape-rendering="crispEdges">
+    <rect width="%d" height="%d" fill="#555"/>
+    <rect x="%d" width="%d" height="%d" fill="%s"/>
+  </g>
+`, leftW, badgeH, leftW, rightW, badgeH, rightColor)
+	}
+
+	leftMidX := float64(leftW) / 2.0
+	rightMidX := float64(leftW) + float64(rightW)/2.0
+	b.WriteString(`  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">` + "\n")
+	if style == ShieldsFlat {
+		fmt.Fprintf(&b, `    <text x="%.1f" y="15" fill="#010101" fill-opacity=".3">%s</text>`+"\n", leftMidX, labelEsc)
+	}
+	fmt.Fprintf(&b, `    <text x="%.1f" y="14">%s</text>`+"\n", leftMidX, labelEsc)
+	if style == ShieldsFlat {
+		fmt.Fprintf(&b, `    <text x="%.1f" y="15" fill="#010101" fill-opacity=".3">%s</text>`+"\n", rightMidX, valEsc)
+	}
+	fmt.Fprintf(&b, `    <text x="%.1f" y="14">%s</text>`+"\n", rightMidX, valEsc)
+	b.WriteString("  </g>\n</svg>\n")
+
+	return b.Bytes(), nil
+}
+
+// WriteShieldsSVG renders r as a compact Shields.io SVG badge and writes it atomically to outputPath.
+func WriteShieldsSVG(outputPath string, r *Report, opts ShieldsOptions) error {
+	trimmed := strings.TrimSpace(outputPath)
+	if trimmed == "" {
+		return fmt.Errorf("empty shields badge output path")
+	}
+	data, err := RenderShieldsSVG(r, opts)
+	if err != nil {
+		return err
+	}
+	return writeAtomicSVG(trimmed, data)
+}
+
 // WriteBadgeSVG renders r with ThemeAuto and writes it atomically to outputPath.
 func WriteBadgeSVG(outputPath string, r *Report) error {
 	return WriteBadgeSVGWithTheme(outputPath, r, ThemeAuto)
@@ -521,6 +893,10 @@ func WriteBadgeSVGWithTheme(outputPath string, r *Report, theme BadgeTheme) erro
 	if err != nil {
 		return err
 	}
+	return writeAtomicSVG(trimmed, data)
+}
+
+func writeAtomicSVG(trimmed string, data []byte) error {
 
 	dir := filepath.Dir(trimmed)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 	"github.com/XYZ1024-alt/git-by/internal/session"
 	"github.com/XYZ1024-alt/git-by/internal/setup"
-	"github.com/XYZ1024-alt/git-by/internal/stats"
 )
 
 func (a *App) cmdSet(args []string) int {
@@ -174,6 +172,16 @@ func (a *App) cmdStatus(args []string) int {
 	}
 	repo.LookupEnv = a.lookupEnv
 
+	byAuthorVal, byAuthorSet, err := repo.ConfigBool("by.author")
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by status: %v\n", err)
+		return 1
+	}
+	authorEnabled := true
+	if byAuthorSet {
+		authorEnabled = byAuthorVal
+	}
+
 	sessionPath, err := repo.SessionPath()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by status: %v\n", err)
@@ -199,7 +207,12 @@ func (a *App) cmdStatus(args []string) int {
 		committerEmail = strings.TrimSpace(ce)
 	}
 
-	authorName := meta.FormatAuthorName(ident.Name)
+	var authorName string
+	if authorEnabled {
+		authorName = meta.FormatAuthorName(ident.Name)
+	} else {
+		authorName = provenance.StripAuthorAttribution(ident.Name)
+	}
 	authorPreview := formatIdentityPreview(authorName, ident.Email)
 	committerPreview := formatIdentityPreview(committerName, committerEmail)
 
@@ -251,7 +264,11 @@ func (a *App) cmdStatus(args []string) int {
 	}
 
 	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("Git Identity Preview"))
-	fmt.Fprintf(a.stdout, "    %-14s %s\n", p.cyan("Git Author"), p.boldGreen(authorPreview))
+	if authorEnabled {
+		fmt.Fprintf(a.stdout, "    %-14s %s\n", p.cyan("Git Author"), p.boldGreen(authorPreview))
+	} else {
+		fmt.Fprintf(a.stdout, "    %-14s %s %s\n", p.cyan("Git Author"), p.boldGreen(authorPreview), p.dim("(by.author off)"))
+	}
 	fmt.Fprintf(a.stdout, "    %-14s %s %s\n", p.cyan("Git Committer"), committerPreview, p.dim("(untouched)"))
 
 	trailers := meta.Trailers()
@@ -280,6 +297,141 @@ func formatIdentityPreview(name, email string) string {
 	default:
 		return "<unconfigured>"
 	}
+}
+
+func (a *App) cmdUnset(args []string) int {
+	var (
+		tools []string
+		pos   []string
+	)
+
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		switch {
+		case tok == "-h" || tok == "--help":
+			a.printUnsetHelp(a.stdout)
+			return 0
+		case tok == "--tool":
+			if i+1 >= len(args) {
+				fmt.Fprintln(a.stderr, "git-by unset: --tool requires a value")
+				return 1
+			}
+			i++
+			t := strings.TrimSpace(args[i])
+			if t == "" {
+				fmt.Fprintln(a.stderr, "git-by unset: --tool requires a non-empty value")
+				return 1
+			}
+			tools = append(tools, t)
+		case strings.HasPrefix(tok, "--tool="):
+			t := strings.TrimSpace(strings.TrimPrefix(tok, "--tool="))
+			if t == "" {
+				fmt.Fprintln(a.stderr, "git-by unset: --tool requires a non-empty value")
+				return 1
+			}
+			tools = append(tools, t)
+		case tok == "--":
+			pos = append(pos, args[i+1:]...)
+			i = len(args)
+		case strings.HasPrefix(tok, "-"):
+			fmt.Fprintf(a.stderr, "git-by unset: unknown flag %q\n", tok)
+			return 1
+		default:
+			pos = append(pos, tok)
+		}
+	}
+
+	if len(pos) == 0 && len(tools) == 0 {
+		fmt.Fprintln(a.stderr, "git-by unset: expected <role|harness|tools> or --tool <name>")
+		a.printUnsetHelp(a.stderr)
+		return 1
+	}
+
+	var (
+		target  string
+		toolArg string
+	)
+	switch len(pos) {
+	case 0:
+		toolArg = strings.Join(tools, ",")
+	case 1:
+		target = pos[0]
+		if len(tools) > 0 {
+			toolArg = strings.Join(tools, ",")
+		}
+	case 2:
+		if len(tools) > 0 || (!strings.EqualFold(pos[0], "tool") && !strings.EqualFold(pos[0], "tools")) {
+			fmt.Fprintf(a.stderr, "git-by unset: unexpected arguments %v\n", pos)
+			a.printUnsetHelp(a.stderr)
+			return 1
+		}
+		target = pos[0]
+		toolArg = pos[1]
+	default:
+		fmt.Fprintf(a.stderr, "git-by unset: too many arguments\n")
+		a.printUnsetHelp(a.stderr)
+		return 1
+	}
+
+	repo, err := git.Discover(a.workDir)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by unset: %v\n", err)
+		return 1
+	}
+	repo.LookupEnv = a.lookupEnv
+
+	sessionPath, err := repo.SessionPath()
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by unset: %v\n", err)
+		return 1
+	}
+
+	meta, exists, err := session.Load(sessionPath)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by unset: failed to load session: %v\n", err)
+		return 1
+	}
+
+	// Validate target/tool even if by-session.json does not exist yet.
+	changed, err := session.UnsetRole(&meta, target, toolArg)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by unset: %v\n", err)
+		return 1
+	}
+
+	p := ansiPalette{enabled: a.useColor(false)}
+	if !exists {
+		fmt.Fprintf(a.stdout, "%s No active git-by session; nothing to unset.\n", p.dim("•"))
+		return 0
+	}
+
+	if meta.IsEmpty() {
+		if err := session.Clear(sessionPath); err != nil {
+			fmt.Fprintf(a.stderr, "git-by unset: failed to clear empty session: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(a.stdout, "%s Unset %s (session cleared).\n", p.boldGreen("✓"), describeUnsetTarget(target, toolArg))
+		return 0
+	}
+
+	if changed {
+		if err := session.Save(sessionPath, meta); err != nil {
+			fmt.Fprintf(a.stderr, "git-by unset: failed to save session: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(a.stdout, "%s Unset %s.\n", p.boldGreen("✓"), describeUnsetTarget(target, toolArg))
+		return 0
+	}
+
+	fmt.Fprintf(a.stdout, "%s %s was not set in current session.\n", p.dim("•"), describeUnsetTarget(target, toolArg))
+	return 0
+}
+
+func describeUnsetTarget(target, toolArg string) string {
+	if toolArg != "" && (target == "" || strings.EqualFold(target, "tool") || strings.EqualFold(target, "tools")) {
+		return "tool " + toolArg
+	}
+	return target
 }
 
 func (a *App) cmdClear(args []string) int {
@@ -353,8 +505,9 @@ func (a *App) cmdHook(args []string) int {
 		}
 
 		scope := git.HookScope{
-			Global: global,
-			BinCmd: binCmd,
+			Global:    global,
+			BinCmd:    binCmd,
+			LookupEnv: a.lookupEnv,
 		}
 		if action == "install" {
 			hooksDir, err := git.InstallHooks(a.workDir, scope)
@@ -448,157 +601,6 @@ func (a *App) cmdHookRun(hookName string, hookArgs []string) int {
 	default:
 		return 0
 	}
-}
-
-func (a *App) cmdStats(args []string) int {
-	var (
-		since     string
-		jsonOut   bool
-		badgePath string
-		theme     = stats.ThemeAuto
-		topN      = 5
-		noColor   bool
-	)
-
-	for i := 0; i < len(args); i++ {
-		tok := args[i]
-		switch {
-		case tok == "-h" || tok == "--help":
-			a.printStatsHelp(a.stdout)
-			return 0
-		case tok == "--json":
-			jsonOut = true
-		case tok == "--no-color":
-			noColor = true
-		case tok == "--since":
-			if i+1 >= len(args) {
-				fmt.Fprintln(a.stderr, "git-by stats: --since requires a value")
-				return 1
-			}
-			i++
-			since = strings.TrimSpace(args[i])
-		case strings.HasPrefix(tok, "--since="):
-			since = strings.TrimSpace(strings.TrimPrefix(tok, "--since="))
-		case tok == "--badge":
-			if i+1 >= len(args) {
-				fmt.Fprintln(a.stderr, "git-by stats: --badge requires an output path")
-				return 1
-			}
-			i++
-			badgePath = strings.TrimSpace(args[i])
-			if badgePath == "" {
-				fmt.Fprintln(a.stderr, "git-by stats: --badge requires a non-empty output path")
-				return 1
-			}
-		case strings.HasPrefix(tok, "--badge="):
-			badgePath = strings.TrimSpace(strings.TrimPrefix(tok, "--badge="))
-			if badgePath == "" {
-				fmt.Fprintln(a.stderr, "git-by stats: --badge requires a non-empty output path")
-				return 1
-			}
-		case tok == "--theme":
-			if i+1 >= len(args) {
-				fmt.Fprintln(a.stderr, "git-by stats: --theme requires a value (auto, dark, or light)")
-				return 1
-			}
-			i++
-			raw := strings.TrimSpace(args[i])
-			if raw == "" {
-				fmt.Fprintln(a.stderr, "git-by stats: --theme requires a non-empty value (auto, dark, or light)")
-				return 1
-			}
-			parsed, err := stats.ParseBadgeTheme(raw)
-			if err != nil {
-				fmt.Fprintf(a.stderr, "git-by stats: %v\n", err)
-				return 1
-			}
-			theme = parsed
-		case strings.HasPrefix(tok, "--theme="):
-			raw := strings.TrimSpace(strings.TrimPrefix(tok, "--theme="))
-			if raw == "" {
-				fmt.Fprintln(a.stderr, "git-by stats: --theme requires a non-empty value (auto, dark, or light)")
-				return 1
-			}
-			parsed, err := stats.ParseBadgeTheme(raw)
-			if err != nil {
-				fmt.Fprintf(a.stderr, "git-by stats: %v\n", err)
-				return 1
-			}
-			theme = parsed
-		case tok == "--top":
-			if i+1 >= len(args) {
-				fmt.Fprintln(a.stderr, "git-by stats: --top requires an integer value")
-				return 1
-			}
-			i++
-			n, err := strconv.Atoi(args[i])
-			if err != nil || n <= 0 {
-				fmt.Fprintf(a.stderr, "git-by stats: --top must be a positive integer, got %q\n", args[i])
-				return 1
-			}
-			topN = n
-		case strings.HasPrefix(tok, "--top="):
-			raw := strings.TrimPrefix(tok, "--top=")
-			n, err := strconv.Atoi(raw)
-			if err != nil || n <= 0 {
-				fmt.Fprintf(a.stderr, "git-by stats: --top must be a positive integer, got %q\n", raw)
-				return 1
-			}
-			topN = n
-		default:
-			fmt.Fprintf(a.stderr, "git-by stats: unknown argument %q\n", tok)
-			return 1
-		}
-	}
-
-	repo, err := git.Discover(a.workDir)
-	if err != nil {
-		fmt.Fprintf(a.stderr, "git-by stats: %v\n", err)
-		return 1
-	}
-
-	report, err := stats.Collect(repo.WorkDir, stats.Options{
-		Since: since,
-		TopN:  topN,
-	})
-	if err != nil {
-		fmt.Fprintf(a.stderr, "git-by stats: %v\n", err)
-		return 1
-	}
-
-	if badgePath != "" {
-		resolvedBadge := badgePath
-		if !filepath.IsAbs(resolvedBadge) {
-			resolvedBadge = filepath.Join(a.workDir, resolvedBadge)
-		}
-		if dir := filepath.Dir(resolvedBadge); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				fmt.Fprintf(a.stderr, "git-by stats: failed to create badge directory: %v\n", err)
-				return 1
-			}
-		}
-		if err := stats.WriteBadgeSVGWithTheme(resolvedBadge, report, theme); err != nil {
-			fmt.Fprintf(a.stderr, "git-by stats: failed to write SVG badge: %v\n", err)
-			return 1
-		}
-	}
-
-	if jsonOut {
-		if err := stats.RenderJSON(a.stdout, report); err != nil {
-			fmt.Fprintf(a.stderr, "git-by stats: failed to render JSON: %v\n", err)
-			return 1
-		}
-		return 0
-	}
-
-	if err := stats.RenderTerminal(a.stdout, report, a.useColor(noColor)); err != nil {
-		fmt.Fprintf(a.stderr, "git-by stats: failed to render stats: %v\n", err)
-		return 1
-	}
-	if badgePath != "" {
-		fmt.Fprintf(a.stdout, "\nSaved SVG badge to %s\n", badgePath)
-	}
-	return 0
 }
 
 func (a *App) cmdInitSkill(args []string) int {

@@ -7,13 +7,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 const (
-	MarkerStart = "<!-- git-by:start -->"
-	MarkerEnd   = "<!-- git-by:end -->"
+	MarkerStart     = "<!-- git-by:start -->"
+	MarkerEnd       = "<!-- git-by:end -->"
+	TemplateVersion = 1
 )
 
 type Scope string
@@ -35,6 +37,7 @@ const (
 type Options struct {
 	Scope             Scope    // ScopeGlobal (default if empty) or ScopeProject
 	HomeDir           string   // required for ScopeGlobal
+	XDGConfigHome     string   // optional $XDG_CONFIG_HOME override for native OpenCode hook path (defaults to ~/.config)
 	DSHHome           string   // optional $DSH_HOME override for DeepSeek Harness (defaults to ~/.dsh)
 	PiAgentDir        string   // optional $PI_CODING_AGENT_DIR override for Pi Agent (defaults to ~/.pi/agent)
 	OmpAgentDir       string   // optional $OMP_CODING_AGENT_DIR override for Oh My Pi (defaults to ~/.omp/agent)
@@ -47,6 +50,7 @@ type Options struct {
 	Agents            []string // optional filter across supported mainstream harnesses
 	SelectedTargets   []string // optional interactive picker target IDs
 	CreateMissingDirs bool     // create parent directories for explicitly selected global targets
+	NativeHooks       bool     // opt-in deterministic native harness hooks/extensions
 	Uninstall         bool
 	DryRun            bool
 }
@@ -160,11 +164,12 @@ func RenderManagedBlock(harness string) string {
 	}
 	lines := []string{
 		MarkerStart,
+		fmt.Sprintf("<!-- git-by:version %d -->", TemplateVersion),
 		"## Git Commit Provenance (`git-by`)",
 		"",
 		"Whenever you participate in code changes or git operations in this workspace, record AI model provenance using `git by` instead of plain `git commit`:",
 		"",
-		"1. **Model ID Format**: Always identify yourself as `<provider>/<model-id>` (e.g., `anthropic/claude-sonnet-4-5`, `google/gemini-3-pro`, `openai/gpt-5`). Never invent unknown model names.",
+		"1. **Model ID Format**: Always identify yourself as `<provider>/<model-id>` (e.g., `anthropic/claude-sonnet-5.5`, `google/gemini-4-carbon`, `openai/gpt-6-astra`). Never invent unknown model names.",
 		"2. **Multi-Agent Handoff (Non-committing roles)**:",
 		"   - If you act as Orchestrator, Planner, Implementer, or Reviewer *without* making the final commit right now, record your contribution before finishing your turn:",
 		"     - Orchestrator: `git by set orch <provider>/<model-id> --harness " + h + "`",
@@ -422,38 +427,62 @@ func agentHarness(agentID string) string {
 	}
 }
 
-// Run executes (or previews when DryRun is true) git-by rule installation or uninstallation.
-func Run(opts Options) (*Summary, error) {
+// TargetStatus describes the diagnostic state of a target's managed git-by block.
+type TargetStatus string
+
+const (
+	StatusMissing  TargetStatus = "missing"
+	StatusCurrent  TargetStatus = "current"
+	StatusOutdated TargetStatus = "outdated"
+	StatusDrifted  TargetStatus = "drifted"
+)
+
+// TargetDiagnostic reports the read-only health and template version state of one setup target.
+type TargetDiagnostic struct {
+	AgentID         string
+	DisplayName     string
+	Path            string
+	DisplayPath     string
+	Harness         string
+	IsStandalone    bool
+	FileExists      bool
+	HasManagedBlock bool
+	Status          TargetStatus
+	InstalledVer    int
+	ExpectedVer     int
+	Reason          string
+}
+
+func resolveSpecsForOptions(opts Options, createMissing bool) (Scope, []targetSpec, error) {
 	scope := opts.Scope
 	if scope == "" {
 		scope = ScopeGlobal
 	}
 	if scope != ScopeGlobal && scope != ScopeProject {
-		return nil, fmt.Errorf("invalid setup scope %q (expected %q or %q)", opts.Scope, ScopeGlobal, ScopeProject)
+		return "", nil, fmt.Errorf("invalid setup scope %q (expected %q or %q)", opts.Scope, ScopeGlobal, ScopeProject)
 	}
 
 	agents, err := ParseAgents(opts.Agents)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 
 	var specs []targetSpec
-	createMissing := opts.CreateMissingDirs && !opts.Uninstall
 	switch scope {
 	case ScopeGlobal:
 		homeDir := strings.TrimSpace(opts.HomeDir)
 		if homeDir == "" {
-			return nil, errors.New("HomeDir is required for global setup")
+			return "", nil, errors.New("HomeDir is required for global setup")
 		}
 		homeDir = filepath.Clean(homeDir)
 		if !dirExists(homeDir) {
-			return nil, fmt.Errorf("home directory %q does not exist", homeDir)
+			return "", nil, fmt.Errorf("home directory %q does not exist", homeDir)
 		}
 		env := globalEnvFromOptions(opts)
 		if len(opts.SelectedTargets) > 0 {
 			selectedAgents, err := ParseAgents(opts.SelectedTargets)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			specs = resolveGlobalTargetsWithEnv(homeDir, env, selectedAgents, createMissing)
 		} else {
@@ -463,20 +492,154 @@ func Run(opts Options) (*Summary, error) {
 	case ScopeProject:
 		projectRoot := strings.TrimSpace(opts.ProjectRoot)
 		if projectRoot == "" {
-			return nil, errors.New("ProjectRoot is required for project setup")
+			return "", nil, errors.New("ProjectRoot is required for project setup")
 		}
 		projectRoot = filepath.Clean(projectRoot)
 		if !dirExists(projectRoot) {
-			return nil, fmt.Errorf("project root %q does not exist", projectRoot)
+			return "", nil, fmt.Errorf("project root %q does not exist", projectRoot)
 		}
 		if len(opts.SelectedTargets) > 0 {
 			var err error
 			specs, err = resolveSelectedProjectTargets(projectRoot, opts.SelectedTargets)
 			if err != nil {
-				return nil, err
+				return "", nil, err
 			}
 		} else {
 			specs = resolveProjectTargets(projectRoot, agents, opts.Uninstall)
+		}
+	}
+
+	return scope, specs, nil
+}
+
+// DiagnoseTargets inspects target rule files without mutating disk state and classifies
+// each target as missing, current, outdated, or drifted relative to TemplateVersion.
+func DiagnoseTargets(opts Options) ([]TargetDiagnostic, error) {
+	opts.Uninstall = false
+	opts.CreateMissingDirs = false
+	_, specs, err := resolveSpecsForOptions(opts, false)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]TargetDiagnostic, 0, len(specs))
+	for _, spec := range specs {
+		diag := TargetDiagnostic{
+			AgentID:      spec.agentID,
+			DisplayName:  spec.displayName,
+			Path:         spec.path,
+			DisplayPath:  spec.displayPath,
+			Harness:      spec.harness,
+			IsStandalone: spec.isStandalone,
+			ExpectedVer:  TemplateVersion,
+		}
+
+		if spec.skipReason != "" {
+			diag.Status = StatusMissing
+			diag.Reason = spec.skipReason
+			out = append(out, diag)
+			continue
+		}
+
+		origBytes, readErr := os.ReadFile(spec.path)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				diag.Status = StatusMissing
+				diag.Reason = "file not found"
+				out = append(out, diag)
+				continue
+			}
+			return nil, fmt.Errorf("read %s: %w", spec.path, readErr)
+		}
+		diag.FileExists = true
+
+		content := string(origBytes)
+		startIdx, endEnd, hasMarkers, markerErr := findManagedRangeChecked(content)
+		if markerErr != nil {
+			diag.HasManagedBlock = true
+			diag.Status = StatusDrifted
+			diag.Reason = markerErr.Error()
+			out = append(out, diag)
+			continue
+		}
+		if !hasMarkers {
+			diag.Status = StatusMissing
+			diag.Reason = "git-by block not configured"
+			out = append(out, diag)
+			continue
+		}
+		diag.HasManagedBlock = true
+
+		block := strings.ReplaceAll(content[startIdx:endEnd], "\r\n", "\n")
+		ver, hasVer := parseManagedBlockVersion(block)
+		diag.InstalledVer = ver
+
+		expected := RenderManagedBlock(spec.harness)
+		matchesCurrent := block == expected
+		if !matchesCurrent && spec.harness == "" && spec.agentID == "agents" {
+			for _, id := range defaultGlobalAgents {
+				if isAgentsMDHarness(id) && block == RenderManagedBlock(agentHarness(id)) {
+					matchesCurrent = true
+					break
+				}
+			}
+		}
+		switch {
+		case !hasVer:
+			diag.Status = StatusOutdated
+			diag.Reason = fmt.Sprintf("legacy unversioned block (v0 < v%d)", TemplateVersion)
+		case ver < TemplateVersion:
+			diag.Status = StatusOutdated
+			diag.Reason = fmt.Sprintf("template v%d < v%d", ver, TemplateVersion)
+		case ver > TemplateVersion:
+			diag.Status = StatusDrifted
+			diag.Reason = fmt.Sprintf("template v%d > expected v%d", ver, TemplateVersion)
+		case !matchesCurrent:
+			diag.Status = StatusDrifted
+			diag.Reason = "managed block content differs from current template"
+		default:
+			diag.Status = StatusCurrent
+		}
+		out = append(out, diag)
+	}
+	return out, nil
+}
+
+// Run executes (or previews when DryRun is true) git-by rule installation or uninstallation.
+func Run(opts Options) (*Summary, error) {
+	createMissing := opts.CreateMissingDirs && !opts.Uninstall
+	scope, specs, err := resolveSpecsForOptions(opts, createMissing)
+	if err != nil {
+		return nil, err
+	}
+
+	var hookSpecs []nativeHookSpec
+	if opts.NativeHooks {
+		hookSpecs, err = resolveNativeHookSpecs(opts, scope, createMissing)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Pre-validate all non-skipped rule targets and native hook targets before writing any file.
+	for _, spec := range specs {
+		if spec.skipReason != "" {
+			continue
+		}
+		origBytes, readErr := os.ReadFile(spec.path)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("read %s: %w", spec.path, readErr)
+		}
+		if _, _, _, markerErr := findManagedRangeChecked(string(origBytes)); markerErr != nil {
+			return nil, fmt.Errorf("%s: %w", spec.displayPath, markerErr)
+		}
+	}
+	for _, hs := range hookSpecs {
+		if err := validateNativeHookTarget(hs); err != nil {
+			return nil, err
 		}
 	}
 
@@ -484,11 +647,22 @@ func Run(opts Options) (*Summary, error) {
 		Scope:     scope,
 		Uninstall: opts.Uninstall,
 		DryRun:    opts.DryRun,
-		Results:   make([]TargetResult, 0, len(specs)),
+		Results:   make([]TargetResult, 0, len(specs)+len(hookSpecs)),
 	}
 
 	for _, spec := range specs {
 		res, err := applyTarget(spec, opts.Uninstall, opts.DryRun)
+		if err != nil {
+			return nil, err
+		}
+		summary.Results = append(summary.Results, res)
+		if isActiveAction(res.Action) {
+			summary.ActiveCount++
+		}
+	}
+
+	for _, hs := range hookSpecs {
+		res, err := applyNativeHookTarget(hs, opts.Uninstall, opts.DryRun)
 		if err != nil {
 			return nil, err
 		}
@@ -1462,7 +1636,10 @@ func upsertTarget(spec targetSpec, dryRun bool) (Action, error) {
 	}
 
 	content := string(origBytes)
-	startIdx, endEnd, hasMarkers := findManagedRange(content)
+	startIdx, endEnd, hasMarkers, markerErr := findManagedRangeChecked(content)
+	if markerErr != nil {
+		return "", fmt.Errorf("%s: %w", spec.displayPath, markerErr)
+	}
 
 	var newContent string
 	var action Action
@@ -1517,7 +1694,10 @@ func uninstallTarget(spec targetSpec, dryRun bool) (Action, string, error) {
 	}
 
 	content := string(origBytes)
-	startIdx, endEnd, hasMarkers := findManagedRange(content)
+	startIdx, endEnd, hasMarkers, markerErr := findManagedRangeChecked(content)
+	if markerErr != nil {
+		return "", "", fmt.Errorf("%s: %w", spec.displayPath, markerErr)
+	}
 	if !hasMarkers {
 		return ActionSkipped, "(not configured)", nil
 	}
@@ -1544,17 +1724,150 @@ func uninstallTarget(spec targetSpec, dryRun bool) (Action, string, error) {
 }
 
 func findManagedRange(content string) (startIdx int, endEnd int, ok bool) {
-	startIdx = strings.Index(content, MarkerStart)
-	if startIdx < 0 {
+	startIdx, endEnd, ok, err := findManagedRangeChecked(content)
+	if err != nil || !ok {
 		return -1, -1, false
 	}
-	searchFrom := startIdx + len(MarkerStart)
-	relEnd := strings.Index(content[searchFrom:], MarkerEnd)
-	if relEnd < 0 {
-		return -1, -1, false
-	}
-	endEnd = searchFrom + relEnd + len(MarkerEnd)
 	return startIdx, endEnd, true
+}
+
+func findManagedRangeChecked(content string) (startIdx int, endEnd int, ok bool, err error) {
+	var afterStart int
+	var found bool
+	startIdx, afterStart, found, err = locateManagedStartMarker(content)
+	if err != nil {
+		return -1, -1, false, err
+	}
+	if !found {
+		return -1, -1, false, nil
+	}
+
+	endRelIdx, endRelAfter, endFound := locateManagedEndMarker(content[afterStart:])
+	if !endFound {
+		return -1, -1, false, fmt.Errorf("unclosed managed block: found start marker without matching %s", MarkerEnd)
+	}
+
+	// Reject nested/unclosed start markers inside the block before the end marker.
+	if _, _, nestedFound, nestedErr := locateManagedStartMarker(content[afterStart : afterStart+endRelIdx]); nestedErr != nil {
+		return -1, -1, false, nestedErr
+	} else if nestedFound {
+		return -1, -1, false, errors.New("multiple or unclosed git-by start marker found")
+	}
+
+	endEnd = afterStart + endRelAfter
+
+	// Reject trailing duplicate or unclosed start markers after the end marker.
+	if _, _, trailingFound, trailingErr := locateManagedStartMarker(content[endEnd:]); trailingErr != nil {
+		return -1, -1, false, trailingErr
+	} else if trailingFound {
+		return -1, -1, false, errors.New("multiple or trailing unclosed git-by start marker found")
+	}
+
+	return startIdx, endEnd, true, nil
+}
+
+func locateManagedStartMarker(content string) (idx int, afterTag int, found bool, err error) {
+	offset := 0
+	for {
+		rel := strings.Index(content[offset:], "<!--")
+		if rel < 0 {
+			return -1, -1, false, nil
+		}
+		idx = offset + rel
+		rest := content[idx+4:]
+
+		ws := 0
+		for ws < len(rest) && (rest[ws] == ' ' || rest[ws] == '\t' || rest[ws] == '\r' || rest[ws] == '\n') {
+			ws++
+		}
+		afterWS := rest[ws:]
+		const token = "git-by:start"
+		if !strings.HasPrefix(afterWS, token) {
+			offset = idx + 4
+			continue
+		}
+
+		afterTok := afterWS[len(token):]
+		if afterTok == "" {
+			return idx, -1, true, errors.New("malformed git-by start marker: missing '-->'")
+		}
+		first := afterTok[0]
+		if first != ' ' && first != '\t' && first != '\r' && first != '\n' && !strings.HasPrefix(afterTok, "-->") {
+			offset = idx + 4
+			continue
+		}
+
+		endRel := strings.Index(afterTok, "-->")
+		nlRel := strings.IndexByte(afterTok, '\n')
+		if endRel < 0 || (nlRel >= 0 && endRel > nlRel) {
+			return idx, -1, true, errors.New("malformed git-by start marker: missing '-->'")
+		}
+
+		afterTag = idx + 4 + ws + len(token) + endRel + 3
+		return idx, afterTag, true, nil
+	}
+}
+
+func locateManagedEndMarker(content string) (idx int, afterTag int, found bool) {
+	offset := 0
+	for {
+		rel := strings.Index(content[offset:], "<!--")
+		if rel < 0 {
+			return -1, -1, false
+		}
+		idx = offset + rel
+		rest := content[idx+4:]
+
+		ws := 0
+		for ws < len(rest) && (rest[ws] == ' ' || rest[ws] == '\t') {
+			ws++
+		}
+		afterWS := rest[ws:]
+		const token = "git-by:end"
+		if !strings.HasPrefix(afterWS, token) {
+			offset = idx + 4
+			continue
+		}
+		afterTok := afterWS[len(token):]
+		ws2 := 0
+		for ws2 < len(afterTok) && (afterTok[ws2] == ' ' || afterTok[ws2] == '\t') {
+			ws2++
+		}
+		if !strings.HasPrefix(afterTok[ws2:], "-->") {
+			offset = idx + 4
+			continue
+		}
+		afterTag = idx + 4 + ws + len(token) + ws2 + 3
+		return idx, afterTag, true
+	}
+}
+
+func parseManagedBlockVersion(block string) (int, bool) {
+	const verPrefix = "<!-- git-by:version "
+	if idx := strings.Index(block, verPrefix); idx >= 0 {
+		rest := block[idx+len(verPrefix):]
+		if endRel := strings.Index(rest, "-->"); endRel >= 0 {
+			numStr := strings.TrimSpace(rest[:endRel])
+			if n, err := strconv.Atoi(numStr); err == nil && n > 0 {
+				return n, true
+			}
+		}
+	}
+
+	// Defensively support attribute-style start markers if encountered.
+	const attrStartPrefix = "<!-- git-by:start "
+	if idx := strings.Index(block, attrStartPrefix); idx >= 0 {
+		rest := block[idx+len(attrStartPrefix):]
+		if endRel := strings.Index(rest, "-->"); endRel >= 0 {
+			attr := strings.TrimSpace(rest[:endRel])
+			attr = strings.TrimPrefix(attr, "version=")
+			attr = strings.TrimPrefix(attr, "v")
+			if n, err := strconv.Atoi(strings.TrimSpace(attr)); err == nil && n > 0 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func stripManagedBlock(before, after string) string {

@@ -254,12 +254,12 @@ func TestCollect_MultiRoleProvenanceAndBreakdowns(t *testing.T) {
 		t.Errorf("TotalLines = %d, want 22", rep.TotalLines)
 	}
 
-	// Verify Implementers leaderboard (4 AI commits total):
-	// anthropic/claude-sonnet-4: 2 commits (#2 explicit + #3 Assisted-by fallback) -> 50%
-	// google/gemini-2.5-pro: 1 commit (#2) -> 25%
+	// Verify Implementers leaderboard (4 AI commits total, 15 AI lines total):
+	// anthropic/claude-sonnet-4: 2 commits (#2 explicit +4/-1 + #3 Assisted-by fallback +5/-0 = 10 lines) -> 50%, 66.67% LOC
+	// google/gemini-2.5-pro: 1 commit (#2 +4/-1 = 5 lines) -> 25%, 33.33% LOC
 	wantImpl := []ModelCount{
-		{Model: "anthropic/claude-sonnet-4", Commits: 2, Percent: 50},
-		{Model: "google/gemini-2.5-pro", Commits: 1, Percent: 25},
+		{Model: "anthropic/claude-sonnet-4", Commits: 2, Percent: 50, Additions: 9, Deletions: 1, Lines: 10, LinesPercent: 66.67},
+		{Model: "google/gemini-2.5-pro", Commits: 1, Percent: 25, Additions: 4, Deletions: 1, Lines: 5, LinesPercent: 33.33},
 	}
 	if len(rep.Implementers) != len(wantImpl) {
 		t.Fatalf("Implementers = %+v, want %+v", rep.Implementers, wantImpl)
@@ -270,9 +270,9 @@ func TestCollect_MultiRoleProvenanceAndBreakdowns(t *testing.T) {
 		}
 	}
 
-	// Planners: openai/o3 in #2 and #4 -> 2 commits (50%)
-	if len(rep.Planners) != 1 || rep.Planners[0] != (ModelCount{Model: "openai/o3", Commits: 2, Percent: 50}) {
-		t.Errorf("Planners = %+v, want [{openai/o3 2 50}]", rep.Planners)
+	// Planners: openai/o3 in #2 (+4/-1) and #4 (+2/-0) -> 2 commits (50%), 7 lines (46.67%)
+	if len(rep.Planners) != 1 || rep.Planners[0] != (ModelCount{Model: "openai/o3", Commits: 2, Percent: 50, Additions: 6, Deletions: 1, Lines: 7, LinesPercent: 46.67}) {
+		t.Errorf("Planners = %+v, want [{openai/o3 2 50 +6/-1 (7, 46.67%%)}]", rep.Planners)
 	}
 	if len(rep.Orchestrators) != 1 || rep.Orchestrators[0].Model != "anthropic/claude-opus-4" {
 		t.Errorf("Orchestrators = %+v", rep.Orchestrators)
@@ -283,8 +283,31 @@ func TestCollect_MultiRoleProvenanceAndBreakdowns(t *testing.T) {
 	if len(rep.Committers) != 1 || rep.Committers[0].Model != "google/gemini-2.5-flash" {
 		t.Errorf("Committers = %+v", rep.Committers)
 	}
-	if len(rep.Harnesses) != 1 || rep.Harnesses[0] != (ModelCount{Model: "pi@1.0.0", Commits: 2, Percent: 50}) {
-		t.Errorf("Harnesses = %+v, want [{pi@1.0.0 2 50}]", rep.Harnesses)
+	wantHarnesses := []ModelCount{
+		{Model: "pi@1.0.0", Commits: 2, Percent: 50, Additions: 6, Deletions: 1, Lines: 7, LinesPercent: 46.67},
+		{Model: "cursor", Commits: 1, Percent: 25, Additions: 5, Deletions: 0, Lines: 5, LinesPercent: 33.33},
+	}
+	if len(rep.Harnesses) != len(wantHarnesses) {
+		t.Fatalf("Harnesses = %+v, want %+v", rep.Harnesses, wantHarnesses)
+	}
+	for i := range wantHarnesses {
+		if rep.Harnesses[i] != wantHarnesses[i] {
+			t.Errorf("Harnesses[%d] = %+v, want %+v", i, rep.Harnesses[i], wantHarnesses[i])
+		}
+	}
+	// Tools: go-test in #2 and #3 (2 commits), golangci-lint in #2 (1 commit), rg in #3 (1 commit)
+	wantTools := []ModelCount{
+		{Model: "go-test", Commits: 2, Percent: 50, Additions: 9, Deletions: 1, Lines: 10, LinesPercent: 66.67},
+		{Model: "golangci-lint", Commits: 1, Percent: 25, Additions: 4, Deletions: 1, Lines: 5, LinesPercent: 33.33},
+		{Model: "rg", Commits: 1, Percent: 25, Additions: 5, Deletions: 0, Lines: 5, LinesPercent: 33.33},
+	}
+	if len(rep.Tools) != len(wantTools) {
+		t.Fatalf("Tools = %+v, want %+v", rep.Tools, wantTools)
+	}
+	for i := range wantTools {
+		if rep.Tools[i] != wantTools[i] {
+			t.Errorf("Tools[%d] = %+v, want %+v", i, rep.Tools[i], wantTools[i])
+		}
 	}
 
 	// Test --since filtering (excludes 2025 human commit #1 -> 5 commits left: 1 Human, 4 AI).

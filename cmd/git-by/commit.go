@@ -16,7 +16,7 @@ func (a *App) cmdCommit(args []string) int {
 		return 0
 	}
 
-	cliMeta, clearTrailers, gitArgs, err := parseCommitArgs(args)
+	cliMeta, clearTrailers, trailersOnly, gitArgs, err := parseCommitArgs(args)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by commit: %v\n", err)
 		return 1
@@ -28,6 +28,17 @@ func (a *App) cmdCommit(args []string) int {
 		return 1
 	}
 	repo.LookupEnv = a.lookupEnv
+
+	byAuthorVal, byAuthorSet, err := repo.ConfigBool("by.author")
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by commit: %v\n", err)
+		return 1
+	}
+	authorEnabled := true
+	if byAuthorSet {
+		authorEnabled = byAuthorVal
+	}
+	keepHumanAuthor := trailersOnly || !authorEnabled
 
 	sessionPath, err := repo.SessionPath()
 	if err != nil {
@@ -74,7 +85,14 @@ func (a *App) cmdCommit(args []string) int {
 		envMeta := session.FromEnv(a.lookupEnv)
 		meta := session.Merge(session.Merge(fileMeta, envMeta), cliMeta)
 
-		authorName = meta.FormatAuthorName(ident.Name)
+		if keepHumanAuthor {
+			authorName = provenance.StripAuthorAttribution(ident.Name)
+			if authorName == "" && userIdent.Name != "" {
+				authorName = provenance.StripAuthorAttribution(userIdent.Name)
+			}
+		} else {
+			authorName = meta.FormatAuthorName(ident.Name)
+		}
 		rawTrailers := meta.Trailers()
 		trailers = make([]string, 0, len(rawTrailers))
 		for _, t := range rawTrailers {
@@ -83,6 +101,14 @@ func (a *App) cmdCommit(args []string) int {
 	}
 
 	authorEmail := ident.Email
+	if authorEmail == "" {
+		authorEmail = userIdent.Email
+	}
+	if hasAmend && !hasExplicitAuthor && !hasResetAuthor && keepHumanAuthor &&
+		len(trailers) == 0 && !clearTrailers &&
+		authorName != "" && authorName != ident.Name && authorEmail != "" {
+		gitArgs = append([]string{"--author=" + authorName + " <" + authorEmail + ">"}, gitArgs...)
+	}
 
 	exitCode, err := repo.Commit(git.CommitRequest{
 		AuthorName:           authorName,
@@ -112,9 +138,10 @@ func (a *App) cmdCommit(args []string) int {
 // parseCommitArgs strips git-by specific flags appearing before "--" while
 // preserving all native git commit flags and their option arguments verbatim
 // in exact order.
-func parseCommitArgs(args []string) (provenance.Metadata, bool, []string, error) {
+func parseCommitArgs(args []string) (provenance.Metadata, bool, bool, []string, error) {
 	var cliMeta provenance.Metadata
 	var clearTrailers bool
+	var trailersOnly bool
 	gitArgs := make([]string, 0, len(args))
 
 	for i := 0; i < len(args); i++ {
@@ -134,9 +161,23 @@ func parseCommitArgs(args []string) (provenance.Metadata, bool, []string, error)
 			rawVal := strings.TrimPrefix(tok, "--clear-trailers=")
 			b, err := strconv.ParseBool(rawVal)
 			if err != nil {
-				return provenance.Metadata{}, false, nil, fmt.Errorf("invalid boolean for --clear-trailers: %q", rawVal)
+				return provenance.Metadata{}, false, false, nil, fmt.Errorf("invalid boolean for --clear-trailers: %q", rawVal)
 			}
 			clearTrailers = b
+			continue
+		}
+
+		if tok == "--trailers-only" {
+			trailersOnly = true
+			continue
+		}
+		if strings.HasPrefix(tok, "--trailers-only=") {
+			rawVal := strings.TrimPrefix(tok, "--trailers-only=")
+			b, err := strconv.ParseBool(rawVal)
+			if err != nil {
+				return provenance.Metadata{}, false, false, nil, fmt.Errorf("invalid boolean for --trailers-only: %q", rawVal)
+			}
+			trailersOnly = b
 			continue
 		}
 
@@ -144,13 +185,13 @@ func parseCommitArgs(args []string) (provenance.Metadata, bool, []string, error)
 			val := inlineVal
 			if !hasInline {
 				if i+1 >= len(args) {
-					return provenance.Metadata{}, false, nil, fmt.Errorf("flag %s requires a value", flagName)
+					return provenance.Metadata{}, false, false, nil, fmt.Errorf("flag %s requires a value", flagName)
 				}
 				i++
 				val = args[i]
 			}
 			if err := applyCLICommitFlag(&cliMeta, flagName, val); err != nil {
-				return provenance.Metadata{}, false, nil, err
+				return provenance.Metadata{}, false, false, nil, err
 			}
 			continue
 		}
@@ -166,11 +207,14 @@ func parseCommitArgs(args []string) (provenance.Metadata, bool, []string, error)
 		gitArgs = append(gitArgs, tok)
 	}
 
+	if clearTrailers && trailersOnly {
+		return provenance.Metadata{}, false, false, nil, fmt.Errorf("--trailers-only cannot be combined with --clear-trailers")
+	}
 	if clearTrailers && !cliMeta.IsEmpty() {
-		return provenance.Metadata{}, false, nil, fmt.Errorf("--clear-trailers cannot be combined with provenance flags")
+		return provenance.Metadata{}, false, false, nil, fmt.Errorf("--clear-trailers cannot be combined with provenance flags")
 	}
 
-	return cliMeta, clearTrailers, gitArgs, nil
+	return cliMeta, clearTrailers, trailersOnly, gitArgs, nil
 }
 
 func matchGitByCommitFlag(tok string) (flagName string, val string, hasInline bool, ok bool) {
