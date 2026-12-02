@@ -67,3 +67,36 @@ release:
   github:
     owner: XYZ1024-alt
     name: git-by
+
+brews:
+  - name: git-by
+    ids:
+      - default
+    repository:
+      owner: XYZ1024-alt
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    directory: Formula
+    homepage: "https://github.com/XYZ1024-alt/git-by"
+    description: "Git subcommand for multi-agent AI coding provenance via Git Trailers"
+    license: "MIT"
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
+    install: |
+      bin.install "git-by"
+    test: |
+      system "#{bin}/git-by", "version"
+
+scoops:
+  - name: git-by
+    ids:
+      - default
+    repository:
+      owner: XYZ1024-alt
+      name: scoop-bucket
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/XYZ1024-alt/git-by"
+    description: "Git subcommand for multi-agent AI coding provenance via Git Trailers"
+    license: "MIT"
+    skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
