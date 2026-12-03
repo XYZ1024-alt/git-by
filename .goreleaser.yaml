@@ -79,7 +79,7 @@ brews:
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
     directory: Formula
     homepage: "https://github.com/XYZ1024-alt/git-by"
-    description: "Git subcommand for multi-agent AI coding provenance via Git Trailers"
+    description: "Zero-agent-intrusion PATH Git shim and passive provenance probes for multi-agent workflows"
     license: "MIT"
     skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
     install: |
@@ -97,6 +97,6 @@ scoops:
       branch: main
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
     homepage: "https://github.com/XYZ1024-alt/git-by"
-    description: "Git subcommand for multi-agent AI coding provenance via Git Trailers"
+    description: "Zero-agent-intrusion PATH Git shim and passive provenance probes for multi-agent workflows"
     license: "MIT"
     skip_upload: "{{ if .Env.TAP_GITHUB_TOKEN }}auto{{ else }}true{{ end }}"
