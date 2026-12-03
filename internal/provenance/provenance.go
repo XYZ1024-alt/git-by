@@ -190,16 +190,21 @@ func isValidProvenanceModelToken(tok string) bool {
 	return true
 }
 
-// FormatAuthorName formats the Git author display name with primary model attribution.
+// FormatAuthorName formats the Git author display name with primary model attribution,
+// or normalized harness attribution when no primary model is recorded.
 // When multiple distinct implementer models are present, it appends " & <M-1> more".
 func (m Metadata) FormatAuthorName(baseUserName string) string {
 	_, short := m.PrimaryModel()
-	if short == "" {
-		return baseUserName
-	}
 	attribution := short
-	if impls := cleanUnique(m.Implementers); len(impls) > 1 {
-		attribution = fmt.Sprintf("%s & %d more", short, len(impls)-1)
+	if attribution != "" {
+		if impls := cleanUnique(m.Implementers); len(impls) > 1 {
+			attribution = fmt.Sprintf("%s & %d more", short, len(impls)-1)
+		}
+	} else if hb := NormalizeHarness(m.Harness); hb != "" && isValidProvenanceModelToken(hb) {
+		attribution = hb
+	}
+	if attribution == "" {
+		return baseUserName
 	}
 	base := StripAuthorAttribution(baseUserName)
 	if base == "" {
@@ -221,24 +226,29 @@ func (m Metadata) Trailers() []Trailer {
 	harness := strings.TrimSpace(m.Harness)
 	tools := cleanUnique(m.Tools)
 
+	var assistedVal string
 	if _, short := m.PrimaryModel(); short != "" {
-		val := short
+		assistedVal = short
 		if hb := harnessBase(harness); hb != "" {
-			val = hb + ":" + short
+			assistedVal = hb + ":" + short
 		}
+	} else if hb := NormalizeHarness(harness); hb != "" {
+		assistedVal = hb
+	}
+	if assistedVal != "" {
 		if len(tools) > 0 {
 			var b strings.Builder
-			b.WriteString(val)
+			b.WriteString(assistedVal)
 			for _, tool := range tools {
 				b.WriteString(" [")
 				b.WriteString(tool)
 				b.WriteByte(']')
 			}
-			val = b.String()
+			assistedVal = b.String()
 		}
 		trailers = append(trailers, Trailer{
 			Key:   "Assisted-by",
-			Value: val,
+			Value: assistedVal,
 		})
 	}
 

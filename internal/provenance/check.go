@@ -129,11 +129,15 @@ func CheckCommitCompliance(input CommitCheckInput, policy CheckPolicy) []Violati
 		}
 	}
 
+	primaryFull, _ := attr.Metadata.PrimaryModel()
 	for _, entry := range attr.AssistedBy {
 		if strings.TrimSpace(entry.Raw) == "" {
 			continue // already reported as RuleEmptyTrailer
 		}
 		if entry.Model == "" {
+			if primaryFull == "" && isValidHarnessOnlyAssistedBy(entry) {
+				continue
+			}
 			add(RuleInvalidModelID, "Assisted-by", fmt.Sprintf("Assisted-by missing model ID: %q", entry.Raw))
 			continue
 		}
@@ -147,7 +151,6 @@ func CheckCommitCompliance(input CommitCheckInput, policy CheckPolicy) []Violati
 	}
 
 	// 3. X-Agent-* vs Assisted-by consistency.
-	primaryFull, _ := attr.Metadata.PrimaryModel()
 	if primaryFull != "" && len(attr.AssistedBy) == 0 {
 		add(RuleAssistedByMismatch, "Assisted-by", fmt.Sprintf("missing Assisted-by trailer for primary model %q", primaryFull))
 	} else if primaryFull != "" && len(attr.AssistedBy) > 0 {
@@ -197,9 +200,15 @@ func CheckCommitCompliance(input CommitCheckInput, policy CheckPolicy) []Violati
 		}
 	}
 
-	// 4. Author attribution model vs trailer primary model consistency.
-	if attr.AuthorModel != "" && primaryFull != "" && !modelsEquivalent(attr.AuthorModel, primaryFull) {
-		add(RuleAuthorModelMismatch, "Author", fmt.Sprintf("author attribution model %q does not match trailer primary model %q", attr.AuthorModel, primaryFull))
+	// 4. Author attribution model/harness vs trailer consistency.
+	if attr.AuthorModel != "" {
+		if primaryFull != "" {
+			if !modelsEquivalent(attr.AuthorModel, primaryFull) {
+				add(RuleAuthorModelMismatch, "Author", fmt.Sprintf("author attribution model %q does not match trailer primary model %q", attr.AuthorModel, primaryFull))
+			}
+		} else if ch := commitHarnessNorm(attr); ch != "" && NormalizeHarness(attr.AuthorModel) != ch {
+			add(RuleAuthorModelMismatch, "Author", fmt.Sprintf("author attribution %q does not match commit harness %q", attr.AuthorModel, ch))
+		}
 	}
 
 	// 5. Policy checks (by.check.*).
@@ -331,6 +340,24 @@ func collectXAgentRoleModels(meta Metadata) []string {
 	return models
 }
 
+func isValidHarnessOnlyAssistedBy(entry AssistedByEntry) bool {
+	if entry.Harness == "" || entry.Model != "" {
+		return false
+	}
+	if strings.ContainsAny(entry.Harness, " \t") {
+		return false
+	}
+	if !isValidProvenanceModelToken(entry.Harness) && !isKnownHarness(entry.Harness) {
+		return false
+	}
+	_, withoutTools := extractBracketTools(strings.TrimSpace(entry.Raw))
+	cleaned := strings.TrimSpace(stripAngleBrackets(withoutTools))
+	if cleaned == "" || strings.HasSuffix(cleaned, ":") {
+		return false
+	}
+	return true
+}
+
 func effectivePolicyModels(attr CommitAttribution) []string {
 	models := collectXAgentRoleModels(attr.Metadata)
 	if len(models) > 0 {
@@ -345,6 +372,9 @@ func effectivePolicyModels(attr CommitAttribution) []string {
 		return models
 	}
 	if attr.AuthorModel != "" {
+		if ch := commitHarnessNorm(attr); ch != "" && NormalizeHarness(attr.AuthorModel) == ch {
+			return nil
+		}
 		return []string{attr.AuthorModel}
 	}
 	return nil

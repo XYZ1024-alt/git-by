@@ -5,11 +5,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/XYZ1024-alt/git-by/internal/git"
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 	"github.com/XYZ1024-alt/git-by/internal/session"
-	"github.com/XYZ1024-alt/git-by/internal/setup"
 )
 
 func (a *App) cmdSet(args []string) int {
@@ -94,9 +93,39 @@ func (a *App) cmdSet(args []string) int {
 		fmt.Fprintf(a.stderr, "git-by set: %v\n", err)
 		return 1
 	}
-	modelArg := pos[1]
 
-	repo, err := git.Discover(a.workDir)
+	modelArg, err := sanitizeCLIModelList("<model>", pos[1])
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by set: %v\n", err)
+		return 1
+	}
+
+	if harness != "" {
+		cleanHarness, ok := provenance.SanitizeHarness(harness)
+		if !ok {
+			fmt.Fprintln(a.stderr, "git-by set: --harness has invalid harness token")
+			return 1
+		}
+		harness = cleanHarness
+	}
+
+	var sanitizedTools []string
+	for _, rawTool := range tools {
+		for _, part := range strings.Split(rawTool, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			cleanTool, ok := provenance.SanitizeToken(trimmed)
+			if !ok {
+				fmt.Fprintln(a.stderr, "git-by set: --tool has invalid tool token")
+				return 1
+			}
+			sanitizedTools = append(sanitizedTools, cleanTool)
+		}
+	}
+
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by set: %v\n", err)
 		return 1
@@ -114,7 +143,7 @@ func (a *App) cmdSet(args []string) int {
 		return 1
 	}
 
-	if err := session.ApplyRole(&meta, role, modelArg, harness, tools, replace); err != nil {
+	if err := session.ApplyRole(&meta, role, modelArg, harness, sanitizedTools, replace); err != nil {
 		fmt.Fprintf(a.stderr, "git-by set: %v\n", err)
 		return 1
 	}
@@ -165,12 +194,21 @@ func (a *App) cmdStatus(args []string) int {
 		}
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by status: %v\n", err)
 		return 1
 	}
-	repo.LookupEnv = a.lookupEnv
+
+	byEnabledVal, byEnabledSet, err := repo.ConfigBool("by.enabled")
+	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by status: %v\n", err)
+		return 1
+	}
+	byEnabled := true
+	if byEnabledSet {
+		byEnabled = byEnabledVal
+	}
 
 	byAuthorVal, byAuthorSet, err := repo.ConfigBool("by.author")
 	if err != nil {
@@ -182,28 +220,52 @@ func (a *App) cmdStatus(args []string) int {
 		authorEnabled = byAuthorVal
 	}
 
+	ttl, _, ttlErr := resolveSessionTTL(repo, nil)
+	if ttlErr != nil {
+		fmt.Fprintln(a.stderr, "git-by status: warning: invalid by.sessionTTL config; using default 12h")
+		ttl = session.DefaultTTL
+	}
+
 	sessionPath, err := repo.SessionPath()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by status: %v\n", err)
 		return 1
 	}
 
-	fileMeta, exists, err := session.Load(sessionPath)
+	now := a.nowTime()
+	rawFileMeta, state, err := session.LoadWithTTL(sessionPath, ttl, now)
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by status: failed to load session: %v\n", err)
 		return 1
 	}
 
-	envMeta := session.FromEnv(a.lookupEnv)
-	meta := session.Merge(fileMeta, envMeta)
+	var effectiveFileMeta provenance.Metadata
+	if state.Exists && !state.Expired {
+		effectiveFileMeta = sanitizeMetadata(rawFileMeta, sessionFieldLabels, func(field string) {
+			fmt.Fprintf(a.stderr, "git-by status: warning: ignoring invalid %s value in staged session\n", field)
+		})
+	}
+
+	lookup := a.envLookup()
+	envMeta := sanitizeMetadata(session.FromEnv(lookup), envFieldLabels, func(envName string) {
+		fmt.Fprintf(a.stderr, "git-by status: warning: ignoring invalid %s value\n", envName)
+	})
+
+	repoRoot := strings.TrimSpace(repo.TopLevel)
+	if repoRoot == "" {
+		repoRoot = repo.WorkDir
+	}
+	probeRes := a.runProbe(repoRoot)
+
+	meta := mergeWithProbe(session.Merge(effectiveFileMeta, envMeta), probeRes)
 
 	ident, _ := repo.UserIdentity()
 	committerName := ident.Name
-	if cn, ok := a.lookupEnv("GIT_COMMITTER_NAME"); ok && strings.TrimSpace(cn) != "" {
+	if cn, ok := lookup("GIT_COMMITTER_NAME"); ok && strings.TrimSpace(cn) != "" {
 		committerName = strings.TrimSpace(cn)
 	}
 	committerEmail := ident.Email
-	if ce, ok := a.lookupEnv("GIT_COMMITTER_EMAIL"); ok && strings.TrimSpace(ce) != "" {
+	if ce, ok := lookup("GIT_COMMITTER_EMAIL"); ok && strings.TrimSpace(ce) != "" {
 		committerEmail = strings.TrimSpace(ce)
 	}
 
@@ -229,18 +291,48 @@ func (a *App) cmdStatus(args []string) int {
 
 	var sourceDesc string
 	switch {
-	case exists && !envMeta.IsEmpty():
-		sourceDesc = fmt.Sprintf("%s + GIT_BY_* env", displaySessionPath)
-	case exists:
-		sourceDesc = fmt.Sprintf("%s (staged)", displaySessionPath)
+	case state.Exists && state.Expired:
+		sourceDesc = fmt.Sprintf("%s %s", displaySessionPath, p.yellow("(expired — ignored by passive shim; run 'git by clear' or 'git by commit')"))
+		if !envMeta.IsEmpty() {
+			sourceDesc += " + GIT_BY_* env"
+		}
+	case state.Exists && !envMeta.IsEmpty():
+		sourceDesc = fmt.Sprintf("%s%s + GIT_BY_* env", displaySessionPath, formatSessionTTLNote(state, ttl, now))
+	case state.Exists:
+		sourceDesc = fmt.Sprintf("%s (staged%s)", displaySessionPath, formatSessionTTLDetail(state, ttl, now))
 	case !envMeta.IsEmpty():
 		sourceDesc = "GIT_BY_* environment (stateless)"
 	default:
 		sourceDesc = fmt.Sprintf("%s (clean)", displaySessionPath)
 	}
-	fmt.Fprintf(a.stdout, "  %-15s %s\n\n", p.dim("Session"), sourceDesc)
+	fmt.Fprintf(a.stdout, "  %-15s %s\n", p.dim("Session"), sourceDesc)
+	if !byEnabled {
+		fmt.Fprintf(a.stdout, "  %-15s %s\n", p.dim("Passive Shim"), p.yellow("disabled (git config by.enabled=false)"))
+	} else if envFlagEnabled(lookup, "GIT_BY_DISABLE") {
+		fmt.Fprintf(a.stdout, "  %-15s %s\n", p.dim("Passive Shim"), p.yellow("disabled (GIT_BY_DISABLE=1)"))
+	}
 
-	fmt.Fprintf(a.stdout, "  %s\n", p.bold("Staged Roles"))
+	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("Environment Probe"))
+	if !probeRes.Detected {
+		fmt.Fprintf(a.stdout, "    %s\n", p.dim("(no AI agent detected — plain terminal)"))
+	} else {
+		harnessLine := probeRes.Harness
+		if probeRes.HarnessSource != "" {
+			harnessLine += " " + p.dim("(via "+probeRes.HarnessSource+")")
+		}
+		fmt.Fprintf(a.stdout, "    %-14s %s\n", p.cyan("Harness"), p.bold(harnessLine))
+		if probeRes.Model != "" {
+			modelLine := probeRes.Model
+			if probeRes.ModelSource != "" {
+				modelLine += " " + p.dim("(via "+probeRes.ModelSource+")")
+			}
+			fmt.Fprintf(a.stdout, "    %-14s %s\n", p.cyan("Model"), p.bold(modelLine))
+		} else {
+			fmt.Fprintf(a.stdout, "    %-14s %s\n", p.cyan("Model"), p.dim("(none — harness-only fallback)"))
+		}
+	}
+
+	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("Staged Roles"))
 	if meta.IsEmpty() {
 		fmt.Fprintf(a.stdout, "    %s\n", p.dim("(none staged — run 'git by set <role> <model>')"))
 	} else {
@@ -284,6 +376,53 @@ func (a *App) cmdStatus(args []string) int {
 
 	fmt.Fprintf(a.stdout, "%s\n", border)
 	return 0
+}
+
+func formatSessionTTLNote(state session.LoadState, ttl time.Duration, now time.Time) string {
+	detail := formatSessionTTLDetail(state, ttl, now)
+	if detail == "" {
+		return ""
+	}
+	return " (" + strings.TrimPrefix(detail, ", ") + ")"
+}
+
+func formatSessionTTLDetail(state session.LoadState, ttl time.Duration, now time.Time) string {
+	if !state.Exists || state.UpdatedAt.IsZero() {
+		return ""
+	}
+	if ttl <= 0 {
+		return ", TTL disabled"
+	}
+	rem := ttl - now.Sub(state.UpdatedAt)
+	if rem <= 0 {
+		return ", expired"
+	}
+	return ", expires in " + formatShortDuration(rem)
+}
+
+func formatShortDuration(d time.Duration) string {
+	if d < time.Minute {
+		return "<1m"
+	}
+	d = d.Round(time.Minute)
+	days := d / (24 * time.Hour)
+	d -= days * 24 * time.Hour
+	hours := d / time.Hour
+	d -= hours * time.Hour
+	mins := d / time.Minute
+
+	switch {
+	case days > 0 && hours > 0:
+		return fmt.Sprintf("%dd%dh", days, hours)
+	case days > 0:
+		return fmt.Sprintf("%dd", days)
+	case hours > 0 && mins > 0:
+		return fmt.Sprintf("%dh%dm", hours, mins)
+	case hours > 0:
+		return fmt.Sprintf("%dh", hours)
+	default:
+		return fmt.Sprintf("%dm", mins)
+	}
 }
 
 func formatIdentityPreview(name, email string) string {
@@ -373,12 +512,11 @@ func (a *App) cmdUnset(args []string) int {
 		return 1
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by unset: %v\n", err)
 		return 1
 	}
-	repo.LookupEnv = a.lookupEnv
 
 	sessionPath, err := repo.SessionPath()
 	if err != nil {
@@ -446,7 +584,7 @@ func (a *App) cmdClear(args []string) int {
 		}
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by clear: %v\n", err)
 		return 1
@@ -465,156 +603,5 @@ func (a *App) cmdClear(args []string) int {
 
 	p := ansiPalette{enabled: a.useColor(false)}
 	fmt.Fprintf(a.stdout, "%s Cleared staged git-by session.\n", p.boldGreen("✓"))
-	return 0
-}
-
-func (a *App) cmdHook(args []string) int {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		a.printHookHelp(a.stdout)
-		return 0
-	}
-
-	action := args[0]
-	rest := args[1:]
-
-	switch action {
-	case "install", "uninstall":
-		global := false
-		binCmd := ""
-		for i := 0; i < len(rest); i++ {
-			tok := rest[i]
-			switch {
-			case tok == "-h" || tok == "--help":
-				a.printHookHelp(a.stdout)
-				return 0
-			case tok == "--global":
-				global = true
-			case tok == "--bin":
-				if i+1 >= len(rest) {
-					fmt.Fprintf(a.stderr, "git-by hook %s: --bin requires a value\n", action)
-					return 1
-				}
-				i++
-				binCmd = strings.TrimSpace(rest[i])
-			case strings.HasPrefix(tok, "--bin="):
-				binCmd = strings.TrimSpace(strings.TrimPrefix(tok, "--bin="))
-			default:
-				fmt.Fprintf(a.stderr, "git-by hook %s: unknown argument %q\n", action, tok)
-				return 1
-			}
-		}
-
-		scope := git.HookScope{
-			Global:    global,
-			BinCmd:    binCmd,
-			LookupEnv: a.lookupEnv,
-		}
-		if action == "install" {
-			hooksDir, err := git.InstallHooks(a.workDir, scope)
-			if err != nil {
-				fmt.Fprintf(a.stderr, "git-by hook install: %v\n", err)
-				return 1
-			}
-			fmt.Fprintf(a.stdout, "Installed git-by hooks in %s\n", hooksDir)
-			return 0
-		}
-		hooksDir, err := git.UninstallHooks(a.workDir, scope)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by hook uninstall: %v\n", err)
-			return 1
-		}
-		fmt.Fprintf(a.stdout, "Uninstalled git-by hooks from %s\n", hooksDir)
-		return 0
-
-	case "run":
-		if len(rest) == 0 {
-			fmt.Fprintln(a.stderr, "git-by hook run: missing hook name")
-			return 1
-		}
-		return a.cmdHookRun(rest[0], rest[1:])
-
-	default:
-		fmt.Fprintf(a.stderr, "git-by hook: unknown subcommand %q\n", action)
-		a.printHookHelp(a.stderr)
-		return 1
-	}
-}
-
-func (a *App) cmdHookRun(hookName string, hookArgs []string) int {
-	if active, ok := a.lookupEnv("GIT_BY_ACTIVE"); ok && active == "1" {
-		return 0
-	}
-
-	switch hookName {
-	case "prepare-commit-msg":
-		if len(hookArgs) < 1 || strings.TrimSpace(hookArgs[0]) == "" {
-			return 0
-		}
-		msgFile := hookArgs[0]
-
-		repo, err := git.Discover(a.workDir)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by hook prepare-commit-msg: %v\n", err)
-			return 1
-		}
-		sessionPath, err := repo.SessionPath()
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by hook prepare-commit-msg: %v\n", err)
-			return 1
-		}
-		fileMeta, _, err := session.Load(sessionPath)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by hook prepare-commit-msg: %v\n", err)
-			return 1
-		}
-		envMeta := session.FromEnv(a.lookupEnv)
-		meta := session.Merge(fileMeta, envMeta)
-
-		rawTrailers := meta.Trailers()
-		if len(rawTrailers) == 0 {
-			return 0
-		}
-		trailers := make([]string, 0, len(rawTrailers))
-		for _, t := range rawTrailers {
-			trailers = append(trailers, t.String())
-		}
-		if err := git.ApplyTrailersToFile(repo.WorkDir, msgFile, trailers); err != nil {
-			fmt.Fprintf(a.stderr, "git-by hook prepare-commit-msg: %v\n", err)
-			return 1
-		}
-		return 0
-
-	case "post-commit":
-		repo, err := git.Discover(a.workDir)
-		if err != nil {
-			return 0
-		}
-		sessionPath, err := repo.SessionPath()
-		if err != nil {
-			return 0
-		}
-		if err := session.Clear(sessionPath); err != nil {
-			fmt.Fprintf(a.stderr, "git-by hook post-commit: warning: %v\n", err)
-		}
-		return 0
-
-	default:
-		return 0
-	}
-}
-
-func (a *App) cmdInitSkill(args []string) int {
-	for _, tok := range args {
-		switch tok {
-		case "-h", "--help":
-			a.printInitSkillHelp(a.stdout)
-			return 0
-		default:
-			fmt.Fprintf(a.stderr, "git-by init-skill: unexpected argument %q\n", tok)
-			return 1
-		}
-	}
-
-	fmt.Fprint(a.stdout, setup.RenderManagedBlock("")+"\n")
 	return 0
 }

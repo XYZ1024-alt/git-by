@@ -122,10 +122,50 @@ func TestPrimaryModelAndFormatAuthorName(t *testing.T) {
 			wantAuthor: "Alice",
 		},
 		{
-			name: "reviewer only has no primary model",
+			name: "reviewer only without harness has no primary model",
+			meta: provenance.Metadata{
+				Reviewer: "openai/o3",
+			},
+			baseAuthor: "Alice",
+			wantFull:   "",
+			wantShort:  "",
+			wantAuthor: "Alice",
+		},
+		{
+			name: "reviewer with harness falls back to normalized harness in author",
 			meta: provenance.Metadata{
 				Reviewer: "openai/o3",
 				Harness:  "pi@1.0.0",
+			},
+			baseAuthor: "Alice",
+			wantFull:   "",
+			wantShort:  "",
+			wantAuthor: "Alice by pi",
+		},
+		{
+			name: "harness only formats author with normalized harness",
+			meta: provenance.Metadata{
+				Harness: "cursor",
+			},
+			baseAuthor: "Alice",
+			wantFull:   "",
+			wantShort:  "",
+			wantAuthor: "Alice by cursor",
+		},
+		{
+			name: "harness only alias with version and empty base author",
+			meta: provenance.Metadata{
+				Harness: "agy@2.0.0",
+			},
+			baseAuthor: "   ",
+			wantFull:   "",
+			wantShort:  "",
+			wantAuthor: "by antigravity",
+		},
+		{
+			name: "invalid harness token leaves author unchanged",
+			meta: provenance.Metadata{
+				Harness: "bad harness",
 			},
 			baseAuthor: "Alice",
 			wantFull:   "",
@@ -348,6 +388,31 @@ func TestTrailersStrictOrderAndDenoising(t *testing.T) {
 		assertTrailerLines(t, got, want)
 	})
 
+	t.Run("harness only emits Assisted-by and X-Agent-Harness without X-Agent-Implementer", func(t *testing.T) {
+		meta := provenance.Metadata{
+			Harness: "cursor",
+		}
+		got := meta.Trailers()
+		want := []string{
+			"Assisted-by: cursor",
+			"X-Agent-Harness: cursor",
+		}
+		assertTrailerLines(t, got, want)
+	})
+
+	t.Run("harness only with alias version and tools", func(t *testing.T) {
+		meta := provenance.Metadata{
+			Harness: "agy@2.0.0",
+			Tools:   []string{"go-test", "golangci-lint"},
+		}
+		got := meta.Trailers()
+		want := []string{
+			"Assisted-by: antigravity [go-test] [golangci-lint]",
+			"X-Agent-Harness: agy@2.0.0",
+		}
+		assertTrailerLines(t, got, want)
+	})
+
 	t.Run("empty metadata emits no trailers", func(t *testing.T) {
 		got := (provenance.Metadata{}).Trailers()
 		if len(got) != 0 {
@@ -401,6 +466,9 @@ func TestStripAuthorAttribution(t *testing.T) {
 
 		// Valid single, multi-model, nested, and no-base suffixes.
 		{"single model", "Ada by claude-sonnet-4", "Ada"},
+		{"harness cursor", "Ada by cursor", "Ada"},
+		{"harness antigravity", "Ada Lovelace by antigravity", "Ada Lovelace"},
+		{"no base harness", "by cursor", ""},
 		{"multi-model suffix", "Ada by gpt-6-astra & 2 more", "Ada"},
 		{"nested repeated single models", "Ada by old-model by new-model", "Ada"},
 		{"nested repeated multi-models", "Ada by m1 & 1 more by m2 & 2 more", "Ada"},

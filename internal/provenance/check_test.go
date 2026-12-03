@@ -456,11 +456,93 @@ func TestCheckCommitCompliance_SlashAndQuotedCoAuthors(t *testing.T) {
 	}
 	for _, co := range allowed {
 		vs := provenance.CheckCommitCompliance(provenance.CommitCheckInput{
-			Hash: "ok-co",
-			Body: "Co-authored-by: " + co + "\nSigned-off-by: " + co + "\n",
+			Hash:       "ok-co",
+			AuthorName: "Ada Lovelace",
+			Body:       "Co-authored-by: " + co + "\nSigned-off-by: " + co + "\n",
 		}, provenance.CheckPolicy{})
 		if len(vs) != 0 {
 			t.Errorf("human identity %q falsely flagged: %+v", co, vs)
 		}
 	}
+}
+
+func TestCheckCommitCompliance_HarnessOnly(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid harness-only round-trip with and without tools and aliases", func(t *testing.T) {
+		metas := []provenance.Metadata{
+			{Harness: "cursor"},
+			{Harness: "cursor@0.50.0", Tools: []string{"go-test"}},
+			{Harness: "agy@2.0.0", Tools: []string{"golangci-lint", "go-test"}},
+			{Harness: "custom-ide@1.2.3"},
+		}
+		for _, meta := range metas {
+			var body string
+			for _, tr := range meta.Trailers() {
+				body += tr.String() + "\n"
+			}
+			vs := provenance.CheckCommitCompliance(provenance.CommitCheckInput{
+				Hash:       "ho-ok",
+				AuthorName: meta.FormatAuthorName("Alice"),
+				Body:       body,
+			}, provenance.CheckPolicy{
+				RequireProvenance:   true,
+				RequireTrailersOnAI: true,
+				RequireHarness:      true,
+			})
+			if len(vs) != 0 {
+				t.Errorf("meta=%+v round-trip violations = %+v\nbody:\n%s", meta, vs, body)
+			}
+		}
+	})
+
+	t.Run("valid standalone Assisted-by known harness without X-Agent-Harness", func(t *testing.T) {
+		vs := provenance.CheckCommitCompliance(provenance.CommitCheckInput{
+			Hash:       "ho-standalone",
+			AuthorName: "Alice by cursor",
+			Body:       "Assisted-by: cursor\n",
+		}, provenance.CheckPolicy{
+			RequireProvenance:   true,
+			RequireTrailersOnAI: true,
+			RequireHarness:      true,
+			AllowedHarnesses:    []string{"cursor"},
+			AllowedProviders:    []string{"anthropic"},
+		})
+		if len(vs) != 0 {
+			t.Fatalf("expected 0 violations, got %+v", vs)
+		}
+	})
+
+	t.Run("author harness mismatch triggers RuleAuthorModelMismatch", func(t *testing.T) {
+		vs := provenance.CheckCommitCompliance(provenance.CommitCheckInput{
+			Hash:       "ho-author-mismatch",
+			AuthorName: "Alice by windsurf",
+			Body:       "Assisted-by: cursor\nX-Agent-Harness: cursor\n",
+		}, provenance.CheckPolicy{})
+		if !hasViolationRule(vs, provenance.RuleAuthorModelMismatch) {
+			t.Errorf("expected %s, got %+v", provenance.RuleAuthorModelMismatch, vs)
+		}
+	})
+
+	t.Run("harness mismatch between Assisted-by and X-Agent-Harness", func(t *testing.T) {
+		vs := provenance.CheckCommitCompliance(provenance.CommitCheckInput{
+			Hash:       "ho-harness-mismatch",
+			AuthorName: "Alice by cursor",
+			Body:       "Assisted-by: cursor\nX-Agent-Harness: windsurf\n",
+		}, provenance.CheckPolicy{})
+		if !hasViolationRule(vs, provenance.RuleHarnessMismatch) {
+			t.Errorf("expected %s, got %+v", provenance.RuleHarnessMismatch, vs)
+		}
+	})
+
+	t.Run("malformed trailing colon Assisted-by still triggers RuleInvalidModelID", func(t *testing.T) {
+		vs := provenance.CheckCommitCompliance(provenance.CommitCheckInput{
+			Hash:       "ho-trailing-colon",
+			AuthorName: "Alice",
+			Body:       "Assisted-by: cursor:\nX-Agent-Harness: cursor\n",
+		}, provenance.CheckPolicy{})
+		if !hasViolationRule(vs, provenance.RuleInvalidModelID) {
+			t.Errorf("expected %s for trailing-colon Assisted-by, got %+v", provenance.RuleInvalidModelID, vs)
+		}
+	})
 }

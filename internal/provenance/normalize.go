@@ -277,3 +277,116 @@ func isValidModelSegment(seg string) bool {
 	}
 	return true
 }
+
+const maxSanitizedLen = 128
+
+// hasForbiddenRawChars rejects CR/LF, other ASCII control characters (except horizontal tab),
+// and angle brackets before whitespace trimming so trailing newlines or angle brackets
+// from untrusted inputs cannot slip past sanitization.
+func hasForbiddenRawChars(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '<' || c == '>' || c == 0x7f || (c < 0x20 && c != '\t') {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeToken validates an untrusted external token (such as a tool name or identifier).
+// It trims surrounding horizontal whitespace, enforces 1..128 bytes with no whitespace,
+// CR/LF, angle brackets, or control characters, and checks isValidProvenanceModelToken.
+func SanitizeToken(raw string) (string, bool) {
+	if hasForbiddenRawChars(raw) {
+		return "", false
+	}
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > maxSanitizedLen {
+		return "", false
+	}
+	if !isValidProvenanceModelToken(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// SanitizeModel validates and canonicalizes an untrusted external model string.
+// It rejects control characters, whitespace, angle brackets, and values >128 bytes,
+// normalizes via NormalizeModel, and validates with ValidateModelID (when '/' is present)
+// or isValidProvenanceModelToken.
+func SanitizeModel(raw string) (string, bool) {
+	if hasForbiddenRawChars(raw) {
+		return "", false
+	}
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > maxSanitizedLen {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '<' || c == '>' || c < 0x20 || c == 0x7f {
+			return "", false
+		}
+	}
+
+	norm := NormalizeModel(s)
+	if len(norm) == 0 || len(norm) > maxSanitizedLen {
+		return "", false
+	}
+	if strings.Contains(norm, "/") {
+		if err := ValidateModelID(norm); err != nil {
+			return "", false
+		}
+		return norm, true
+	}
+	if !isValidProvenanceModelToken(norm) {
+		return "", false
+	}
+	return norm, true
+}
+
+// SanitizeHarness validates and canonicalizes an untrusted external harness string
+// ("name" or "name@ver"). It enforces <=128 bytes and safe token characters, normalizes
+// the base harness via NormalizeHarness, and preserves a valid "@ver" suffix when present.
+func SanitizeHarness(raw string) (string, bool) {
+	if hasForbiddenRawChars(raw) {
+		return "", false
+	}
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > maxSanitizedLen {
+		return "", false
+	}
+
+	rawBase := s
+	ver := ""
+	if idx := strings.LastIndexByte(s, '@'); idx > 0 {
+		rawBase = s[:idx]
+		ver = s[idx+1:]
+		if ver == "" || strings.ContainsAny(ver, "@/") || !isValidProvenanceModelToken(ver) {
+			return "", false
+		}
+	}
+
+	if rawBase == "" || strings.Contains(rawBase[1:], "@") {
+		return "", false
+	}
+	if !isValidProvenanceModelToken(rawBase) {
+		if !(strings.HasPrefix(rawBase, "@") && isKnownHarness(rawBase)) {
+			return "", false
+		}
+	}
+
+	normBase := NormalizeHarness(rawBase)
+	if normBase == "" || !isValidProvenanceModelToken(normBase) {
+		return "", false
+	}
+
+	out := normBase
+	if ver != "" {
+		out = normBase + "@" + ver
+	}
+	if len(out) > maxSanitizedLen || !isValidProvenanceModelToken(out) {
+		return "", false
+	}
+	return out, true
+}

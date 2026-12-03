@@ -8,8 +8,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/XYZ1024-alt/git-by/internal/setup"
 )
 
 func TestCompletionAllShellsAndSyntax(t *testing.T) {
@@ -48,7 +46,10 @@ func TestCompletionAllShellsAndSyntax(t *testing.T) {
 	requiredCommands := []string{
 		"set", "unset", "status", "clear", "commit",
 		"blame", "log", "check", "doctor", "stats",
-		"setup", "hook", "harness-hook", "completion", "init-skill", "prompt", "version", "help",
+		"setup", "completion", "version", "help",
+	}
+	removedCommands := []string{
+		"harness-hook", "init-skill", "--with-hooks", "--native-hooks", "--agent",
 	}
 	requiredRoles := []string{
 		"orchestrator", "orch", "planner", "plan",
@@ -77,13 +78,18 @@ func TestCompletionAllShellsAndSyntax(t *testing.T) {
 					t.Fatalf("completion %s missing subcommand %q", tc.arg, cmd)
 				}
 			}
+			for _, removed := range removedCommands {
+				if strings.Contains(out, removed) {
+					t.Fatalf("completion %s still contains removed command/flag %q", tc.arg, removed)
+				}
+			}
 			for _, role := range requiredRoles {
 				if !strings.Contains(out, role) {
 					t.Fatalf("completion %s missing role/target %q", tc.arg, role)
 				}
 			}
-			m3m4Flags := []string{
-				"with-hooks", "native-hooks",
+			expectedFlags := []string{
+				"no-path", "system", "uninstall", "remove", "dry-run",
 				"until", "path", "author", "trend", "trends",
 				"repo", "repos", "normalize", "format", "badge-style", "shields",
 			}
@@ -91,12 +97,12 @@ func TestCompletionAllShellsAndSyntax(t *testing.T) {
 				if !strings.Contains(out, "-l trailers-only") {
 					t.Fatalf("completion fish missing -l trailers-only flag")
 				}
-				for _, fl := range m3m4Flags {
+				for _, fl := range expectedFlags {
 					if !strings.Contains(out, "-l "+fl) {
 						t.Fatalf("completion fish missing -l %s flag", fl)
 					}
 				}
-				for _, sub := range []string{"set", "unset", "blame", "hook", "harness-hook", "completion", "help"} {
+				for _, sub := range []string{"set", "unset", "blame", "setup", "completion", "help"} {
 					want := "__fish_git_using_command by; and __fish_seen_subcommand_from " + sub
 					if !strings.Contains(out, want) {
 						t.Fatalf("completion fish missing git-by subcommand positional completion %q", want)
@@ -106,25 +112,15 @@ func TestCompletionAllShellsAndSyntax(t *testing.T) {
 				if !strings.Contains(out, "--trailers-only") {
 					t.Fatalf("completion %s missing --trailers-only flag", tc.arg)
 				}
-				for _, fl := range m3m4Flags {
+				for _, fl := range expectedFlags {
 					if !strings.Contains(out, "--"+fl) {
 						t.Fatalf("completion %s missing --%s flag", tc.arg, fl)
 					}
 				}
 			}
-			for _, h := range []string{"claude", "cursor", "gemini", "windsurf", "codex", "opencode", "pi", "generic"} {
-				if !strings.Contains(out, h) {
-					t.Fatalf("completion %s missing harness-hook target %q", tc.arg, h)
-				}
-			}
 			for _, val := range []string{"terminal", "json", "md", "week", "month", "card", "shields"} {
 				if !strings.Contains(out, val) {
 					t.Fatalf("completion %s missing stats option value %q", tc.arg, val)
-				}
-			}
-			for _, agent := range setup.SupportedAgentIDs() {
-				if !strings.Contains(out, agent) {
-					t.Fatalf("completion %s missing supported agent %q", tc.arg, agent)
 				}
 			}
 

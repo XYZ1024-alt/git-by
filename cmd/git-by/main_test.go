@@ -134,13 +134,14 @@ func (e *testEnv) applyProcessEnv(extra map[string]string) func(string) (string,
 	}
 
 	e.t.Setenv("PATH", newPath)
-	e.t.Setenv("HOME", e.homeDir)
+	e.t.Setenv("HOME", targetHome)
 	e.t.Setenv("USERPROFILE", targetHome)
 	e.t.Setenv("XDG_CONFIG_HOME", filepath.Join(targetHome, ".config"))
 	e.t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	e.t.Setenv("GIT_CONFIG_GLOBAL", e.globalCfg)
 	e.t.Setenv("GIT_CEILING_DIRECTORIES", e.rootDir)
-	// Clear any ambient GIT_BY_* / GIT_AUTHOR_* / GIT_COMMITTER_* / NO_COLOR in host shell.
+	e.t.Setenv("GIT_BY_NO_PROCESS_PROBE", "1")
+	// Clear any ambient GIT_BY_* / AI host / GIT_AUTHOR_* / GIT_COMMITTER_* / NO_COLOR in host shell.
 	for _, k := range []string{
 		"GIT_BY_ORCHESTRATOR",
 		"GIT_BY_PLANNER",
@@ -150,20 +151,38 @@ func (e *testEnv) applyProcessEnv(extra map[string]string) func(string) (string,
 		"GIT_BY_HARNESS",
 		"GIT_BY_TOOLS",
 		"GIT_BY_ACTIVE",
+		"GIT_BY_DISABLE",
+		"GIT_BY_HOME",
+		"__GIT_BY_SHIM_DEPTH",
+		"ANTIGRAVITY_AGENT",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"ANTIGRAVITY_CSRF_TOKEN",
+		"CLAUDECODE",
+		"CLAUDE_CODE_SESSION_ID",
+		"CLAUDE_CODE_ENTRYPOINT",
+		"ANTHROPIC_MODEL",
+		"CLAUDE_MODEL",
+		"CODEX_THREAD_ID",
+		"CODEX_SANDBOX",
+		"CODEX_CI",
+		"CODEX_MODEL",
+		"OPENAI_MODEL",
+		"GEMINI_CLI",
+		"GEMINI_MODEL",
+		"OPENCODE",
+		"OPENCODE_SESSION_ID",
+		"OPENCODE_MODEL",
+		"PI_MODEL",
+		"AIDER_MODEL",
+		"CURSOR_TRACE_ID",
+		"CURSOR_AGENT",
+		"WINDSURF_AGENT",
 		"GIT_AUTHOR_NAME",
 		"GIT_AUTHOR_EMAIL",
 		"GIT_COMMITTER_NAME",
 		"GIT_COMMITTER_EMAIL",
 		"NO_COLOR",
-		"DSH_HOME",
-		"DSH_AGENTS_HOME",
-		"PI_CODING_AGENT_DIR",
-		"OMP_CODING_AGENT_DIR",
 		"CODEX_HOME",
-		"COPILOT_HOME",
-		"CLINE_DIR",
-		"KIMI_CODE_HOME",
-		"HERMES_HOME",
 	} {
 		if _, exists := extra[k]; !exists {
 			e.t.Setenv(k, "")
@@ -558,84 +577,30 @@ func TestPreCommitFailurePreservesSessionAndPrepareCommitMsgChaining(t *testing.
 	}
 }
 
-func TestHookInstallUninstallAndNativeGitCommit(t *testing.T) {
+func TestRemovedLegacySubcommandsReturnError(t *testing.T) {
 	env := newTestRepo(t)
 	repo := env.repoDir
 
-	// Pre-populate an existing custom prepare-commit-msg hook to verify backup/chaining/restore.
-	hooksDir := filepath.Join(repo, ".git", "hooks")
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		t.Fatalf("mkdir hooks: %v", err)
-	}
-	customPrep := filepath.Join(hooksDir, "prepare-commit-msg")
-	customScript := "#!/bin/sh\nTMP=\"$1.origtmp\"\nprintf '[ORIG-HOOK] ' > \"$TMP\"\ncat \"$1\" >> \"$TMP\"\nmv \"$TMP\" \"$1\"\n"
-	if err := os.WriteFile(customPrep, []byte(customScript), 0o755); err != nil {
-		t.Fatalf("write custom prepare-commit-msg: %v", err)
-	}
-
-	// Install local git-by hooks.
-	env.mustRunApp(repo, nil, "hook", "install")
-
-	// Stage AI provenance and commit using NATIVE `git commit`!
-	env.mustRunApp(repo, nil, "set", "impl", "openai/gpt-5", "--harness", "codex@1.1.0")
-	env.writeFile(repo, "native.go", "package native\n")
-	env.mustGit(repo, nil, "add", "native.go")
-	env.mustGit(repo, nil, "commit", "-m", "feat: native commit with sense-free hook")
-
-	body := env.mustGit(repo, nil, "log", "-1", "--format=%B")
-	for _, want := range []string{
-		"[ORIG-HOOK] feat: native commit with sense-free hook",
-		"Assisted-by: codex:gpt-5",
-		"X-Agent-Implementer: openai/gpt-5",
-		"X-Agent-Harness: codex@1.1.0",
-	} {
-		if !strings.Contains(body, want) {
-			t.Fatalf("native commit missing %q:\n%s", want, body)
+	for _, removed := range []string{"hook", "harness-hook", "init-skill", "prompt"} {
+		code, _, errOut := env.runApp(repo, nil, removed)
+		if code == 0 || !strings.Contains(errOut, "unknown command") {
+			t.Fatalf("removed subcommand %q expected unknown command error, got code=%d stderr=%q", removed, code, errOut)
+		}
+		helpCode, _, helpErr := env.runApp(repo, nil, "help", removed)
+		if helpCode == 0 || !strings.Contains(helpErr, "unknown help topic") {
+			t.Fatalf("help for removed subcommand %q expected unknown help topic, got code=%d stderr=%q", removed, helpCode, helpErr)
 		}
 	}
 
-	// Verify post-commit hook cleared by-session.json automatically!
-	sessionFile := filepath.Join(repo, ".git", "by-session.json")
-	if _, err := os.Stat(sessionFile); !os.IsNotExist(err) {
-		t.Fatalf("expected post-commit hook to clear by-session.json, got err=%v", err)
-	}
-
-	// Verify `git by commit` while hooks are installed does NOT duplicate trailers (GIT_BY_ACTIVE=1).
-	env.writeFile(repo, "combo.go", "package native\nconst C = 2\n")
-	env.mustGit(repo, nil, "add", "combo.go")
-	env.mustRunApp(repo, nil, "commit", "--impl", "anthropic/claude-sonnet-4", "-m", "feat: git-by commit with installed hooks")
-	comboBody := env.mustGit(repo, nil, "log", "-1", "--format=%B")
-	if strings.Count(comboBody, "Assisted-by:") != 1 {
-		t.Fatalf("expected exactly 1 Assisted-by trailer, got:\n%s", comboBody)
-	}
-
-	// Uninstall local hooks and verify original custom hook is restored intact.
-	env.mustRunApp(repo, nil, "hook", "uninstall")
-	env.mustRunApp(repo, nil, "set", "impl", "openai/gpt-5")
-	env.writeFile(repo, "after_uninstall.go", "package native\nconst D = 3\n")
-	env.mustGit(repo, nil, "add", "after_uninstall.go")
-	env.mustGit(repo, nil, "commit", "-m", "chore: after uninstall")
-
-	afterBody := env.mustGit(repo, nil, "log", "-1", "--format=%B")
-	if !strings.HasPrefix(afterBody, "[ORIG-HOOK] chore: after uninstall") {
-		t.Fatalf("expected restored custom prepare-commit-msg hook to run, got:\n%s", afterBody)
-	}
-	if strings.Contains(afterBody, "Assisted-by:") {
-		t.Fatalf("expected no git-by trailers after hook uninstall, got:\n%s", afterBody)
-	}
-
-	// Test --global hook install / uninstall inside isolated HOME/GIT_CONFIG_GLOBAL.
-	installGlobalOut := env.mustRunApp(repo, nil, "hook", "install", "--global")
-	if !strings.Contains(installGlobalOut, filepath.Join(env.homeDir, ".config", "git", "hooks")) {
-		t.Fatalf("unexpected global install output: %s", installGlobalOut)
-	}
-	uninstallGlobalOut := env.mustRunApp(repo, nil, "hook", "uninstall", "--global")
-	if !strings.Contains(uninstallGlobalOut, filepath.Join(env.homeDir, ".config", "git", "hooks")) {
-		t.Fatalf("unexpected global uninstall output: %s", uninstallGlobalOut)
+	rootHelp := env.mustRunApp(repo, nil, "help")
+	for _, removed := range []string{"harness-hook", "init-skill", "git by hook"} {
+		if strings.Contains(rootHelp, removed) {
+			t.Fatalf("root help still mentions removed feature %q:\n%s", removed, rootHelp)
+		}
 	}
 }
 
-func TestStatsJSONTerminalBadgeAndInitSkill(t *testing.T) {
+func TestStatsJSONTerminalBadgeAndHelp(t *testing.T) {
 	env := newTestRepo(t)
 	repo := env.repoDir
 
@@ -706,28 +671,6 @@ func TestStatsJSONTerminalBadgeAndInitSkill(t *testing.T) {
 		}
 	}
 
-	// 3) `git by init-skill` and alias `git by prompt`, plus `version` and `help`.
-	skillOut := env.mustRunApp(repo, nil, "init-skill")
-	promptOut := env.mustRunApp(repo, nil, "prompt")
-	if skillOut != promptOut {
-		t.Fatalf("expected 'init-skill' and 'prompt' outputs to match")
-	}
-	wantUnified := setup.RenderManagedBlock("") + "\n"
-	if skillOut != wantUnified {
-		t.Fatalf("init-skill output did not match setup.RenderManagedBlock(\"\")+\\n:\ngot:\n%s\nwant:\n%s", skillOut, wantUnified)
-	}
-	for _, want := range []string{
-		"<!-- git-by:start -->",
-		"<!-- git-by:end -->",
-		"<your-harness-name>",
-		"git by set",
-		"git by commit",
-	} {
-		if !strings.Contains(skillOut, want) {
-			t.Fatalf("init-skill output missing %q:\n%s", want, skillOut)
-		}
-	}
-
 	verOut := env.mustRunApp(repo, nil, "version")
 	if !strings.Contains(verOut, version) {
 		t.Fatalf("unexpected version output: %q", verOut)
@@ -738,363 +681,79 @@ func TestStatsJSONTerminalBadgeAndInitSkill(t *testing.T) {
 	}
 }
 
-func TestSetupGlobalAutoDetectDryRunIdempotencyAndLosslessUninstall(t *testing.T) {
+func TestSetupShimInstallDryRunIdempotencyAndUninstall(t *testing.T) {
 	env := newTestRepo(t)
 	repo := env.repoDir
 
-	// Use an isolated virtual HOME passed via lookupEnv/extraEnv so real $HOME is never touched.
 	virtHome := filepath.Join(env.rootDir, "virtual-home")
-	if err := os.MkdirAll(filepath.Join(virtHome, ".gemini"), 0o755); err != nil {
-		t.Fatalf("mkdir .gemini: %v", err)
+	if err := os.MkdirAll(virtHome, 0o755); err != nil {
+		t.Fatalf("mkdir virtHome: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(virtHome, ".claude"), 0o755); err != nil {
-		t.Fatalf("mkdir .claude: %v", err)
-	}
-	origPiContent := "# Personal Pi System Rules\n\n- Prefer pure stdlib Go.\n- Always run tests with -race.\n"
-	piRulesPath := filepath.Join(virtHome, ".pi", "agent", "APPEND_SYSTEM.md")
-	if err := os.MkdirAll(filepath.Dir(piRulesPath), 0o755); err != nil {
-		t.Fatalf("mkdir .pi/agent: %v", err)
-	}
-	if err := os.WriteFile(piRulesPath, []byte(origPiContent), 0o644); err != nil {
-		t.Fatalf("write APPEND_SYSTEM.md: %v", err)
-	}
-	// Note: .codex and .config/opencode are intentionally absent!
+	homeEnv := map[string]string{"HOME": virtHome, "USERPROFILE": virtHome}
+	shimPath := setup.ShimBinaryPath(virtHome, nil, runtime.GOOS)
 
-	homeEnv := map[string]string{"HOME": virtHome}
-	agyRulesPath := filepath.Join(virtHome, ".gemini", "config", "rules", "git-by.md")
-	claudeRulesPath := filepath.Join(virtHome, ".claude", "rules", "git-by.md")
-	codexDir := filepath.Join(virtHome, ".codex")
-	opencodeDir := filepath.Join(virtHome, ".config", "opencode")
-
-	// 1) --dry-run + --no-color must preview actions and write zero files/dirs.
+	// 1) --dry-run + --no-color previews without writing files.
 	dryOut := env.mustRunApp(repo, homeEnv, "setup", "--dry-run", "--no-color")
 	if strings.Contains(dryOut, "\x1b[") {
-		t.Fatalf("expected no ANSI escape codes with --no-color, got:\n%s", dryOut)
+		t.Fatalf("expected no ANSI codes with --no-color, got:\n%s", dryOut)
 	}
-	for _, want := range []string{"Antigravity", "Pi Agent", "Claude Code", "Codex", "OpenCode"} {
-		if !strings.Contains(dryOut, want) {
-			t.Fatalf("dry-run output missing %q:\n%s", want, dryOut)
-		}
+	if !strings.Contains(dryOut, "dry-run") || !strings.Contains(dryOut, shimPath) {
+		t.Fatalf("unexpected dry-run output:\n%s", dryOut)
 	}
-	for _, mustNotExist := range []string{agyRulesPath, claudeRulesPath, codexDir, opencodeDir} {
-		if _, err := os.Stat(mustNotExist); !os.IsNotExist(err) {
-			t.Fatalf("dry-run unexpectedly created %s (err=%v)", mustNotExist, err)
-		}
-	}
-	afterDryPi, err := os.ReadFile(piRulesPath)
-	if err != nil {
-		t.Fatalf("read APPEND_SYSTEM.md after dry-run: %v", err)
-	}
-	if !bytes.Equal(afterDryPi, []byte(origPiContent)) {
-		t.Fatalf("dry-run mutated APPEND_SYSTEM.md:\ngot:  %q\nwant: %q", string(afterDryPi), origPiContent)
+	if _, err := os.Stat(shimPath); !os.IsNotExist(err) {
+		t.Fatalf("dry-run unexpectedly created shim at %s (err=%v)", shimPath, err)
 	}
 
-	// 2) Default `git by setup` (global scope) installs/updates detected agents & skips absent ones.
-	installOut := env.mustRunApp(repo, homeEnv, "setup")
-	for _, want := range []string{"Antigravity", "Pi Agent", "Claude Code", "Codex", "OpenCode"} {
-		if !strings.Contains(installOut, want) {
-			t.Fatalf("setup output missing %q:\n%s", want, installOut)
-		}
+	// 2) Install shim and shell profiles.
+	installOut := env.mustRunApp(repo, homeEnv, "setup", "--no-color")
+	if !strings.Contains(installOut, "[installed]") || !strings.Contains(installOut, shimPath) {
+		t.Fatalf("unexpected setup install output:\n%s", installOut)
+	}
+	if _, err := os.Stat(shimPath); err != nil {
+		t.Fatalf("expected shim created at %s: %v", shimPath, err)
 	}
 
-	// Absent directories MUST NOT be created.
-	for _, absentDir := range []string{codexDir, opencodeDir} {
-		if _, err := os.Stat(absentDir); !os.IsNotExist(err) {
-			t.Fatalf("setup unexpectedly created uninstalled agent dir %s (err=%v)", absentDir, err)
-		}
+	// 3) Second run is idempotent.
+	secondOut := env.mustRunApp(repo, homeEnv, "setup", "--no-color")
+	if !strings.Contains(secondOut, shimPath) {
+		t.Fatalf("unexpected idempotent setup output:\n%s", secondOut)
 	}
 
-	agyBytes, err := os.ReadFile(agyRulesPath)
-	if err != nil {
-		t.Fatalf("expected %s to be created: %v", agyRulesPath, err)
+	// 4) --no-path + --remove removes shim cleanly.
+	removeOut := env.mustRunApp(repo, homeEnv, "setup", "--uninstall", "--no-color")
+	if !strings.Contains(removeOut, "[removed]") {
+		t.Fatalf("unexpected uninstall output:\n%s", removeOut)
 	}
-	if !strings.Contains(string(agyBytes), "--harness antigravity") ||
-		!strings.Contains(string(agyBytes), setup.MarkerStart) ||
-		!strings.Contains(string(agyBytes), setup.MarkerEnd) {
-		t.Fatalf("unexpected Antigravity rule content:\n%s", string(agyBytes))
-	}
-
-	claudeBytes, err := os.ReadFile(claudeRulesPath)
-	if err != nil {
-		t.Fatalf("expected %s to be created: %v", claudeRulesPath, err)
-	}
-	if !strings.Contains(string(claudeBytes), "--harness claude-code") {
-		t.Fatalf("unexpected Claude Code rule content:\n%s", string(claudeBytes))
+	if _, err := os.Stat(shimPath); !os.IsNotExist(err) {
+		t.Fatalf("expected shim deleted after --uninstall, err=%v", err)
 	}
 
-	piBytesAfterFirst, err := os.ReadFile(piRulesPath)
-	if err != nil {
-		t.Fatalf("read APPEND_SYSTEM.md: %v", err)
+	// 5) --no-path install works without modifying profiles.
+	noPathHome := filepath.Join(env.rootDir, "nopath-home")
+	if err := os.MkdirAll(noPathHome, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(piBytesAfterFirst), origPiContent) ||
-		!strings.Contains(string(piBytesAfterFirst), "--harness pi") {
-		t.Fatalf("APPEND_SYSTEM.md missing original header or pi harness:\n%s", string(piBytesAfterFirst))
+	noPathEnv := map[string]string{"HOME": noPathHome, "USERPROFILE": noPathHome}
+	noPathOut := env.mustRunApp(repo, noPathEnv, "setup", "--no-path", "--no-color")
+	if !strings.Contains(noPathOut, "Prepend") {
+		t.Fatalf("expected manual PATH hint with --no-path:\n%s", noPathOut)
 	}
-
-	// 3) Second run (`--global`) must be 100% idempotent with zero duplicate markers.
-	env.mustRunApp(repo, homeEnv, "setup", "--global")
-	for _, path := range []string{agyRulesPath, claudeRulesPath, piRulesPath} {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		if strings.Count(string(b), setup.MarkerStart) != 1 || strings.Count(string(b), setup.MarkerEnd) != 1 {
-			t.Fatalf("expected exactly 1 managed block in %s, got:\n%s", path, string(b))
-		}
-	}
-	piBytesAfterSecond, err := os.ReadFile(piRulesPath)
-	if err != nil {
-		t.Fatalf("read APPEND_SYSTEM.md after second run: %v", err)
-	}
-	if !bytes.Equal(piBytesAfterFirst, piBytesAfterSecond) {
-		t.Fatalf("second setup run was not idempotent on APPEND_SYSTEM.md:\nfirst:\n%s\nsecond:\n%s",
-			string(piBytesAfterFirst), string(piBytesAfterSecond))
+	if _, err := os.Stat(setup.ShimBinaryPath(noPathHome, nil, runtime.GOOS)); err != nil {
+		t.Fatalf("expected shim installed with --no-path: %v", err)
 	}
 
-	// 4) `--agent` filtering + `--remove` alias on explicit global agent (`cursor`).
-	env.mustRunApp(repo, homeEnv, "setup", "--global", "--agent", "cursor")
-	cursorRulesPath := filepath.Join(virtHome, ".cursorrules")
-	cursorBytes, err := os.ReadFile(cursorRulesPath)
-	if err != nil {
-		t.Fatalf("expected %s after --agent cursor: %v", cursorRulesPath, err)
-	}
-	if !strings.Contains(string(cursorBytes), "--harness cursor") {
-		t.Fatalf("expected --harness cursor in .cursorrules:\n%s", string(cursorBytes))
-	}
-	if _, err := os.Stat(filepath.Join(virtHome, ".cursor")); !os.IsNotExist(err) {
-		t.Fatalf("expected ~/.cursor directory not to be created when absent, got err=%v", err)
-	}
-	env.mustRunApp(repo, homeEnv, "setup", "--global", "--agent=cursor", "--remove")
-	if _, err := os.Stat(cursorRulesPath); !os.IsNotExist(err) {
-		t.Fatalf("expected %s deleted after --remove, got err=%v", cursorRulesPath, err)
-	}
-
-	// 5) `--uninstall` deletes standalone files and restores APPEND_SYSTEM.md byte-for-byte.
-	env.mustGit(repo, homeEnv, "by", "setup", "--uninstall")
-	for _, deleted := range []string{agyRulesPath, claudeRulesPath} {
-		if _, err := os.Stat(deleted); !os.IsNotExist(err) {
-			t.Fatalf("expected standalone rule file %s deleted on --uninstall, got err=%v", deleted, err)
-		}
-	}
-	restoredPiBytes, err := os.ReadFile(piRulesPath)
-	if err != nil {
-		t.Fatalf("expected APPEND_SYSTEM.md preserved after --uninstall: %v", err)
-	}
-	if !bytes.Equal(restoredPiBytes, []byte(origPiContent)) {
-		t.Fatalf("APPEND_SYSTEM.md was not restored byte-for-byte!\ngot:  %q\nwant: %q",
-			string(restoredPiBytes), origPiContent)
-	}
-}
-
-func TestSetupProjectScopeSubdirAndValidationErrors(t *testing.T) {
-	env := newTestRepo(t)
-	repo := env.repoDir
-
-	origClaude := "# Repository Claude Rules\n\nFollow Go style guidelines and run go vet.\n"
-	claudePath := filepath.Join(repo, "CLAUDE.md")
-	env.writeFile(repo, "CLAUDE.md", origClaude)
-
-	subDir := filepath.Join(repo, "pkg", "nested")
-	if err := os.MkdirAll(subDir, 0o755); err != nil {
-		t.Fatalf("mkdir nested subdir: %v", err)
-	}
-
-	// 1) Run `git by setup --project` from a nested subdirectory; verify root resolution.
-	projOut := env.mustRunApp(subDir, map[string]string{"NO_COLOR": "1"}, "setup", "--project")
-	if !strings.Contains(projOut, "AGENTS.md") || !strings.Contains(projOut, "CLAUDE.md") {
-		t.Fatalf("project setup output missing AGENTS.md or CLAUDE.md:\n%s", projOut)
-	}
-	if _, err := os.Stat(filepath.Join(subDir, "AGENTS.md")); !os.IsNotExist(err) {
-		t.Fatalf("expected AGENTS.md at repo root, not inside nested subdir")
-	}
-
-	agentsPath := filepath.Join(repo, "AGENTS.md")
-	agentsBytes, err := os.ReadFile(agentsPath)
-	if err != nil {
-		t.Fatalf("expected %s to be created: %v", agentsPath, err)
-	}
-	if !strings.Contains(string(agentsBytes), "<your-harness-name>") ||
-		!strings.Contains(string(agentsBytes), setup.MarkerStart) {
-		t.Fatalf("unexpected AGENTS.md content:\n%s", string(agentsBytes))
-	}
-
-	claudeUpdated, err := os.ReadFile(claudePath)
-	if err != nil {
-		t.Fatalf("read CLAUDE.md: %v", err)
-	}
-	if !strings.HasPrefix(string(claudeUpdated), origClaude) ||
-		!strings.Contains(string(claudeUpdated), "--harness claude-code") {
-		t.Fatalf("unexpected updated CLAUDE.md content:\n%s", string(claudeUpdated))
-	}
-
-	// Absent .cursorrules and .windsurfrules MUST NOT be created on default --project scan.
-	for _, absent := range []string{
-		filepath.Join(repo, ".cursorrules"),
-		filepath.Join(repo, ".windsurfrules"),
-	} {
-		if _, err := os.Stat(absent); !os.IsNotExist(err) {
-			t.Fatalf("expected %s NOT to be created during default --project setup (err=%v)", absent, err)
-		}
-	}
-
-	// 2) Explicit `--project --agent cursor,windsurf` creates them, and `--remove` deletes them.
-	env.mustRunApp(repo, nil, "setup", "--project", "--agent", "cursor,windsurf")
-	for _, p := range []string{filepath.Join(repo, ".cursorrules"), filepath.Join(repo, ".windsurfrules")} {
-		if _, err := os.Stat(p); err != nil {
-			t.Fatalf("expected %s created when explicitly requested: %v", p, err)
-		}
-	}
-	env.mustRunApp(repo, nil, "setup", "--project", "--agent", "cursor", "--agent", "windsurf", "--remove")
-	for _, p := range []string{filepath.Join(repo, ".cursorrules"), filepath.Join(repo, ".windsurfrules")} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Fatalf("expected %s deleted after --remove, got err=%v", p, err)
-		}
-	}
-
-	// 3) `git by setup --project --uninstall` deletes standalone-empty AGENTS.md & restores CLAUDE.md byte-for-byte.
-	env.mustRunApp(repo, nil, "setup", "--project", "--uninstall")
-	if _, err := os.Stat(agentsPath); !os.IsNotExist(err) {
-		t.Fatalf("expected %s deleted on --project --uninstall, got err=%v", agentsPath, err)
-	}
-	restoredClaude, err := os.ReadFile(claudePath)
-	if err != nil {
-		t.Fatalf("expected CLAUDE.md preserved after --project --uninstall: %v", err)
-	}
-	if !bytes.Equal(restoredClaude, []byte(origClaude)) {
-		t.Fatalf("CLAUDE.md was not restored byte-for-byte!\ngot:  %q\nwant: %q", string(restoredClaude), origClaude)
-	}
-
-	// 4) Help & validation error cases.
+	// 6) Validation errors and help text.
 	helpSetup := env.mustRunApp(repo, nil, "help", "setup")
-	for _, flag := range []string{
-		"--global", "--project", "--agent", "dsh", "omp", "gemini", "copilot", "cline",
-		"roo", "kilo", "droid", "amp", "goose", "crush", "kiro", "continue",
-		"trae", "augment", "qwen", "kimi", "codebuddy", "junie", "zed", "aider",
-		"openhands", "hermes", "--yes", "-y", "--uninstall", "--remove", "--dry-run",
-	} {
+	for _, flag := range []string{"--no-path", "--system", "--uninstall", "--remove", "--dry-run", "--no-color"} {
 		if !strings.Contains(helpSetup, flag) {
 			t.Fatalf("help setup missing %q:\n%s", flag, helpSetup)
 		}
 	}
-
-	if code, _, errOut := env.runApp(repo, nil, "setup", "--global", "--project"); code != 1 {
-		t.Fatalf("expected exit 1 when combining --global and --project, got %d (stderr: %s)", code, errOut)
+	if code, _, errOut := env.runApp(repo, homeEnv, "setup", "--no-path", "--system"); code != 1 || errOut == "" {
+		t.Fatalf("expected exit 1 combining --no-path and --system, got code=%d stderr=%q", code, errOut)
 	}
-	if code, _, errOut := env.runApp(repo, nil, "setup", "--agent", "nonexistent-agent"); code != 1 {
-		t.Fatalf("expected exit 1 for unknown --agent, got %d (stderr: %s)", code, errOut)
-	}
-	if code, _, errOut := env.runApp(repo, nil, "setup", "--agent"); code != 1 {
-		t.Fatalf("expected exit 1 for missing --agent value, got %d (stderr: %s)", code, errOut)
-	}
-
-	nonGitDir := filepath.Join(env.rootDir, "not-a-git-repo")
-	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
-		t.Fatalf("mkdir nonGitDir: %v", err)
-	}
-	if code, _, errOut := env.runApp(nonGitDir, nil, "setup", "--project"); code != 1 {
-		t.Fatalf("expected exit 1 for --project outside git repo, got %d (stderr: %s)", code, errOut)
-	}
-}
-
-func TestSetupInteractiveAppFlowsYesFlagAndCancel(t *testing.T) {
-	env := newTestRepo(t)
-	repo := env.repoDir
-
-	virtHome := filepath.Join(env.rootDir, "interactive-home")
-	if err := os.MkdirAll(filepath.Join(virtHome, ".gemini"), 0o755); err != nil {
-		t.Fatalf("mkdir .gemini: %v", err)
-	}
-	homeEnv := map[string]string{"HOME": virtHome, "NO_COLOR": "1"}
-
-	runInteractive := func(workDir string, input string, args ...string) (int, string, string, int) {
-		t.Helper()
-		lookup := env.applyProcessEnv(homeEnv)
-		var stdout, stderr bytes.Buffer
-		restored := 0
-		app := &App{
-			stdin:     strings.NewReader(input),
-			stdout:    &stdout,
-			stderr:    &stderr,
-			lookupEnv: lookup,
-			workDir:   workDir,
-			isTTY:     func() bool { return true },
-			rawMode: func() (func(), error) {
-				return func() { restored++ }, nil
-			},
-		}
-		code := app.Run(args)
-		return code, stdout.String(), stderr.String(), restored
-	}
-
-	// 1) Ctrl+C exits 130, restores terminal, writes nothing.
-	code, out, _, restored := runInteractive(repo, "\x03", "setup")
-	if code != 130 || restored != 1 {
-		t.Fatalf("Ctrl+C expected code=130 restored=1, got code=%d restored=%d\nout:\n%s", code, restored, out)
-	}
-	if _, err := os.Stat(filepath.Join(virtHome, ".gemini", "config")); !os.IsNotExist(err) {
-		t.Fatalf("Ctrl+C unexpectedly created files")
-	}
-
-	// 2) 0 agents selected + Enter prints clean notice, exits 0, writes nothing.
-	// Only Antigravity (index 0) is pre-selected -> Space unchecks it -> Enter confirms 0 selected.
-	code, out, _, restored = runInteractive(repo, " \r", "setup")
-	if code != 0 || restored != 1 {
-		t.Fatalf("0-selected expected code=0 restored=1, got code=%d restored=%d", code, restored)
-	}
-	if !strings.Contains(out, "No agents selected; nothing changed.") {
-		t.Fatalf("expected 0-selected message, got:\n%s", out)
-	}
-	if _, err := os.Stat(filepath.Join(virtHome, ".gemini", "config")); !os.IsNotExist(err) {
-		t.Fatalf("0-selected Enter unexpectedly created files")
-	}
-
-	// 3) Interactive global install: keep Antigravity checked, move down to OpenCode (index 4: jjjj)
-	// and DeepSeek Harness (index 5: j), toggle both with Space, confirm with Enter -> creates both!
-	code, out, errOut, restored := runInteractive(repo, "jjjj j \r", "setup")
-	if code != 0 || restored != 1 {
-		t.Fatalf("interactive install failed: code=%d restored=%d stderr=%s\nout:\n%s", code, restored, errOut, out)
-	}
-	if _, err := os.Stat(filepath.Join(virtHome, ".gemini", "config", "rules", "git-by.md")); err != nil {
-		t.Fatalf("expected Antigravity rule installed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(virtHome, ".config", "opencode", "AGENTS.md")); err != nil {
-		t.Fatalf("expected OpenCode rule installed in newly created dir: %v", err)
-	}
-	dshGlobalRule := filepath.Join(virtHome, ".dsh", "AGENTS.md")
-	if b, err := os.ReadFile(dshGlobalRule); err != nil || !strings.Contains(string(b), "--harness dsh") {
-		t.Fatalf("expected DeepSeek Harness rule installed at %s with --harness dsh: err=%v", dshGlobalRule, err)
-	}
-
-	// 4) --yes (-y) on a TTY skips interactive picker completely (even with empty stdin!).
-	code, out, errOut, restored = runInteractive(repo, "", "setup", "-y")
-	if code != 0 || restored != 0 {
-		t.Fatalf("--yes on TTY should not enter raw mode: code=%d restored=%d stderr=%s", code, restored, errOut)
-	}
-	if !strings.Contains(out, "Configured 3 agent(s).") {
-		t.Fatalf("unexpected --yes output:\n%s", out)
-	}
-
-	// 5) Interactive --project install & --project --uninstall.
-	// In empty repo, AGENTS.md (index 0) is pre-selected; move down to Cursor (.cursorrules, index 2: jj), Space, Enter.
-	code, out, errOut, restored = runInteractive(repo, "jj \r", "setup", "--project")
-	if code != 0 || restored != 1 {
-		t.Fatalf("interactive --project failed: code=%d restored=%d stderr=%s", code, restored, errOut)
-	}
-	for _, rel := range []string{"AGENTS.md", ".cursorrules"} {
-		if _, err := os.Stat(filepath.Join(repo, rel)); err != nil {
-			t.Fatalf("expected %s created in interactive --project: %v", rel, err)
-		}
-	}
-
-	// Interactive --project --uninstall pre-selects both configured files -> Enter removes both!
-	code, out, errOut, restored = runInteractive(repo, "\r", "setup", "--project", "--uninstall")
-	if code != 0 || restored != 1 {
-		t.Fatalf("interactive --project --uninstall failed: code=%d restored=%d stderr=%s", code, restored, errOut)
-	}
-	for _, rel := range []string{"AGENTS.md", ".cursorrules"} {
-		if _, err := os.Stat(filepath.Join(repo, rel)); !os.IsNotExist(err) {
-			t.Fatalf("expected %s removed in interactive --project --uninstall, err=%v", rel, err)
-		}
+	if code, _, errOut := env.runApp(repo, homeEnv, "setup", "--agent", "claude"); code != 1 || errOut == "" {
+		t.Fatalf("expected exit 1 for removed --agent flag, got code=%d stderr=%q", code, errOut)
 	}
 }
 
@@ -1354,41 +1013,5 @@ func TestCommitAmendTrailerCleanupClearTrailersAndLookupEnv(t *testing.T) {
 	lookupAuthor := strings.TrimSpace(env.mustGit(repo, nil, "log", "-1", "--format=%an"))
 	if lookupAuthor != "Alice Lovelace by gpt-5" {
 		t.Fatalf("lookupEnv commit author = %q, want %q", lookupAuthor, "Alice Lovelace by gpt-5")
-	}
-}
-
-func TestHarnessHookAndSetupWithHooksDispatchHelp(t *testing.T) {
-	env := newTestRepo(t)
-	repo := env.repoDir
-
-	rootHelp := env.mustRunApp(repo, nil, "help")
-	if !strings.Contains(rootHelp, "harness-hook <harness>") {
-		t.Fatalf("root help missing harness-hook:\n%s", rootHelp)
-	}
-
-	topicHelp := env.mustRunApp(repo, nil, "help", "harness-hook")
-	if !strings.Contains(topicHelp, "git by harness-hook <harness>") {
-		t.Fatalf("help harness-hook missing usage:\n%s", topicHelp)
-	}
-
-	setupHelp := env.mustRunApp(repo, nil, "setup", "--help")
-	if !strings.Contains(setupHelp, "--with-hooks") {
-		t.Fatalf("setup --help missing --with-hooks:\n%s", setupHelp)
-	}
-
-	// Default setup without --with-hooks must NOT create native hook files.
-	env.mustRunApp(repo, nil, "setup", "--project", "--agent", "claude,cursor", "--yes")
-	for _, rel := range []string{".claude/settings.json", ".cursor/hooks.json"} {
-		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(rel))); !os.IsNotExist(err) {
-			t.Fatalf("default setup unexpectedly created %s", rel)
-		}
-	}
-
-	// Opt-in --with-hooks creates native hook configs cleanly.
-	env.mustRunApp(repo, nil, "setup", "--with-hooks", "--project", "--agent", "claude,cursor", "--yes")
-	for _, rel := range []string{".claude/settings.json", ".cursor/hooks.json"} {
-		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(rel))); err != nil {
-			t.Fatalf("setup --with-hooks missing %s: %v", rel, err)
-		}
 	}
 }

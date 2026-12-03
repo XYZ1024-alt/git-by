@@ -786,3 +786,93 @@ func TestCollect_AuthorOnlyMultiModelFormats(t *testing.T) {
 		t.Fatalf("Total=%d AI=%d Human=%d, want Total=4 AI=3 Human=1", rep.TotalCommits, rep.AI.Commits, rep.Human.Commits)
 	}
 }
+
+func TestCollect_HarnessOnlyCommits(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "harness-only-repo")
+	initTempRepo(t, repoDir)
+
+	// 1. Human commit (+2/-0)
+	writeTestFile(t, filepath.Join(repoDir, "human.txt"), []byte("line1\nline2\n"))
+	commitWithEnv(t, repoDir, "Alice", "2026-04-01T10:00:00Z", "docs: human commit")
+
+	// 2. Harness-only commit with Assisted-by + X-Agent-Harness (+3/-0)
+	writeTestFile(t, filepath.Join(repoDir, "cursor.go"), []byte("package app\n\nfunc cursorEdit() {}\n"))
+	commitWithEnv(t, repoDir, "Alice by cursor", "2026-04-02T10:00:00Z",
+		"feat: cursor edit\n\nAssisted-by: cursor\nX-Agent-Harness: cursor")
+
+	// 3. Harness-only commit with alias + version + tools (+4/-0)
+	writeTestFile(t, filepath.Join(repoDir, "agy.go"), []byte("package app\n\nfunc agyEdit() {\n}\n"))
+	commitWithEnv(t, repoDir, "Alice by antigravity", "2026-04-03T10:00:00Z",
+		"feat: antigravity edit\n\nAssisted-by: antigravity [go-test]\nX-Agent-Harness: agy@2.0.0")
+
+	// 4. Standalone Assisted-by known harness without X-Agent-Harness (+1/-0)
+	writeTestFile(t, filepath.Join(repoDir, "standalone.txt"), []byte("solo\n"))
+	commitWithEnv(t, repoDir, "Alice by cursor", "2026-04-04T10:00:00Z",
+		"chore: standalone cursor edit\n\nAssisted-by: cursor")
+
+	// Raw (unnormalized) stats
+	rep, err := Collect(repoDir, Options{})
+	if err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if rep.TotalCommits != 4 || rep.Human.Commits != 1 || rep.AI.Commits != 3 {
+		t.Fatalf("commits: total=%d human=%d ai=%d, want 4/1/3", rep.TotalCommits, rep.Human.Commits, rep.AI.Commits)
+	}
+	if rep.Human.Additions != 2 || rep.AI.Additions != 8 || rep.AI.Deletions != 0 || rep.TotalLines != 10 {
+		t.Fatalf("lines: human=+%d/-%d ai=+%d/-%d total=%d, want +2/-0, +8/-0, 10",
+			rep.Human.Additions, rep.Human.Deletions, rep.AI.Additions, rep.AI.Deletions, rep.TotalLines)
+	}
+	if len(rep.Implementers) != 0 {
+		t.Fatalf("Implementers leaderboard polluted by harness names: %+v", rep.Implementers)
+	}
+	wantHarnesses := []ModelCount{
+		{Model: "cursor", Commits: 2, Percent: 66.67, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
+		{Model: "agy@2.0.0", Commits: 1, Percent: 33.33, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
+	}
+	if len(rep.Harnesses) != len(wantHarnesses) {
+		t.Fatalf("Harnesses = %+v, want %+v", rep.Harnesses, wantHarnesses)
+	}
+	for i := range wantHarnesses {
+		if rep.Harnesses[i] != wantHarnesses[i] {
+			t.Errorf("Harnesses[%d] = %+v, want %+v", i, rep.Harnesses[i], wantHarnesses[i])
+		}
+	}
+	if len(rep.Tools) != 1 || rep.Tools[0].Model != "go-test" || rep.Tools[0].Commits != 1 {
+		t.Errorf("Tools = %+v, want [{go-test 1 ...}]", rep.Tools)
+	}
+
+	// Normalized stats canonicalizes agy@2.0.0 -> antigravity while keeping Implementers empty.
+	normRep, err := Collect(repoDir, Options{Normalize: true})
+	if err != nil {
+		t.Fatalf("Collect(Normalize=true) failed: %v", err)
+	}
+	if len(normRep.Implementers) != 0 {
+		t.Fatalf("normalized Implementers = %+v, want empty", normRep.Implementers)
+	}
+	wantNormHarnesses := []ModelCount{
+		{Model: "cursor", Commits: 2, Percent: 66.67, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
+		{Model: "antigravity", Commits: 1, Percent: 33.33, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
+	}
+	if len(normRep.Harnesses) != len(wantNormHarnesses) {
+		t.Fatalf("normalized Harnesses = %+v, want %+v", normRep.Harnesses, wantNormHarnesses)
+	}
+	for i := range wantNormHarnesses {
+		if normRep.Harnesses[i] != wantNormHarnesses[i] {
+			t.Errorf("normalized Harnesses[%d] = %+v, want %+v", i, normRep.Harnesses[i], wantNormHarnesses[i])
+		}
+	}
+
+	// Verify renderers handle harness-only AI commits cleanly.
+	var termBuf bytes.Buffer
+	if err := RenderTerminal(&termBuf, normRep, false); err != nil {
+		t.Fatalf("RenderTerminal failed: %v", err)
+	}
+	if !strings.Contains(termBuf.String(), "cursor") || !strings.Contains(termBuf.String(), "antigravity") {
+		t.Errorf("terminal output missing harnesses:\n%s", termBuf.String())
+	}
+	svg, err := RenderBadgeSVG(normRep)
+	if err != nil {
+		t.Fatalf("RenderBadgeSVG failed: %v", err)
+	}
+	validateStrictSVG(t, svg)
+}

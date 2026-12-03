@@ -182,12 +182,11 @@ func (a *App) cmdCheck(args []string) int {
 		return 0
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by check: %v\n", err)
 		return 1
 	}
-	repo.LookupEnv = a.lookupEnv
 
 	policy, err := loadCheckPolicy(repo, opts)
 	if err != nil {
@@ -334,8 +333,12 @@ func loadCheckPolicy(repo *git.Repo, opts checkOptions) (provenance.CheckPolicy,
 }
 
 func resolveDefaultCheckRange(repo *git.Repo, lookupEnv func(string) (string, bool)) string {
+	gitBin := repo.GitBin
+	if gitBin == "" {
+		gitBin = "git"
+	}
 	runGit := func(args ...string) (string, bool) {
-		cmd := exec.Command("git", args...)
+		cmd := exec.Command(gitBin, args...)
 		cmd.Dir = repo.WorkDir
 		cmd.Env = buildGitCmdEnv(lookupEnv)
 		var stdout bytes.Buffer

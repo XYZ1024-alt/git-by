@@ -1,6 +1,7 @@
 package provenance_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
@@ -149,4 +150,135 @@ func TestValidateModelID(t *testing.T) {
 			t.Errorf("ValidateModelID(%q) expected error, got nil", m)
 		}
 	}
+}
+
+func TestSanitizers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SanitizeToken", func(t *testing.T) {
+		valid := []struct {
+			raw  string
+			want string
+		}{
+			{"go-test", "go-test"},
+			{"  golangci-lint  ", "golangci-lint"},
+			{"\truff@0.1\t", "ruff@0.1"},
+			{"openai/gpt-5.2:beta+1", "openai/gpt-5.2:beta+1"},
+			{strings.Repeat("a", 128), strings.Repeat("a", 128)},
+		}
+		for _, tc := range valid {
+			got, ok := provenance.SanitizeToken(tc.raw)
+			if !ok || got != tc.want {
+				t.Errorf("SanitizeToken(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+			}
+		}
+
+		invalid := []string{
+			"",
+			"   ",
+			"bad token",
+			"bad\ttoken",
+			"evil\nCo-authored-by: Bot",
+			"evil\r\n",
+			"evil\n",
+			"<script>",
+			"a<b>c",
+			"-leading-dash",
+			"@leading-at",
+			"ctrl\x00byte",
+			"esc\x1b[31m",
+			strings.Repeat("a", 129),
+		}
+		for _, raw := range invalid {
+			if got, ok := provenance.SanitizeToken(raw); ok || got != "" {
+				t.Errorf("SanitizeToken(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+			}
+		}
+	})
+
+	t.Run("SanitizeModel", func(t *testing.T) {
+		valid := []struct {
+			raw  string
+			want string
+		}{
+			{"  claude-sonnet-4  ", "anthropic/claude-sonnet-4"},
+			{"GPT-5", "openai/gpt-5"},
+			{"openrouter/google/gemini-2.5-pro", "google/gemini-2.5-pro"},
+			{"ollama/llama3:8b", "ollama/llama3:8b"},
+			{"custom-bare-model", "custom-bare-model"},
+		}
+		for _, tc := range valid {
+			got, ok := provenance.SanitizeModel(tc.raw)
+			if !ok || got != tc.want {
+				t.Errorf("SanitizeModel(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+			}
+		}
+
+		invalid := []string{
+			"",
+			"   ",
+			"Anthropic / Claude-Sonnet-4",
+			"anthropic/claude-sonnet-4\nX-Agent-Reviewer: evil/model",
+			"anthropic/claude-sonnet-4\r\n",
+			"<provider>/<model>",
+			"anthropic/",
+			"/claude",
+			"openrouter//gemini",
+			"anthropic/-bad",
+			"-bad-bare",
+			"bad model",
+			"ctrl\x07bell",
+			strings.Repeat("a", 129),
+			"claude-" + strings.Repeat("x", 115), // exceeds 128 bytes after prepending "anthropic/"
+		}
+		for _, raw := range invalid {
+			if got, ok := provenance.SanitizeModel(raw); ok || got != "" {
+				t.Errorf("SanitizeModel(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+			}
+		}
+	})
+
+	t.Run("SanitizeHarness", func(t *testing.T) {
+		valid := []struct {
+			raw  string
+			want string
+		}{
+			{"cursor", "cursor"},
+			{"  agy  ", "antigravity"},
+			{"agy@2.0.1", "antigravity@2.0.1"},
+			{"Claude-Code@1.0.0", "claude-code@1.0.0"},
+			{"claude@1.2.3-beta+1", "claude-code@1.2.3-beta+1"},
+			{"@anthropic-ai/claude-code@1.2.3", "claude-code@1.2.3"},
+			{"@anthropic-ai/claude-code", "claude-code"},
+			{"CustomHarness@3.1.4", "customharness@3.1.4"},
+		}
+		for _, tc := range valid {
+			got, ok := provenance.SanitizeHarness(tc.raw)
+			if !ok || got != tc.want {
+				t.Errorf("SanitizeHarness(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
+			}
+		}
+
+		invalid := []string{
+			"",
+			"   ",
+			"claude@",
+			"@",
+			"@1.0.0",
+			"@unknown/pkg",
+			"claude@1.0@2.0",
+			"claude@1.0/bad",
+			"bad harness",
+			"cursor\nX-Evil: 1",
+			"cursor\r\n",
+			"cursor<evil>",
+			"-bad",
+			strings.Repeat("a", 129),
+		}
+		for _, raw := range invalid {
+			if got, ok := provenance.SanitizeHarness(raw); ok || got != "" {
+				t.Errorf("SanitizeHarness(%q) = (%q, %v), want (\"\", false)", raw, got, ok)
+			}
+		}
+	})
 }

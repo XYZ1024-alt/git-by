@@ -289,12 +289,11 @@ func (a *App) cmdLog(args []string) int {
 		return 0
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by log: %v\n", err)
 		return 1
 	}
-	repo.LookupEnv = a.lookupEnv
 
 	var matchedSHAs []string
 	err = repo.StreamLog(git.LogQueryOptions{Args: opts.queryArgs}, func(entry git.CommitLogEntry) error {
@@ -329,7 +328,11 @@ func (a *App) cmdLog(args []string) int {
 		renderArgs = append(renderArgs, opts.postDashPaths...)
 	}
 
-	cmd := exec.Command("git", renderArgs...)
+	gitBin := repo.GitBin
+	if gitBin == "" {
+		gitBin = "git"
+	}
+	cmd := exec.Command(gitBin, renderArgs...)
 	cmd.Dir = repo.WorkDir
 	cmd.Env = buildGitCmdEnv(a.lookupEnv)
 	cmd.Stdin = strings.NewReader(strings.Join(matchedSHAs, "\n") + "\n")

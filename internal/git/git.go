@@ -10,18 +10,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/XYZ1024-alt/git-by/internal/provenance"
 )
 
 const (
-	managedHookMarker = "# git-by-managed-hook"
-	sessionFileName   = "by-session.json"
-	maxHookCopyDepth  = 32
+	sessionFileName  = "by-session.json"
+	maxHookCopyDepth = 32
 )
-
-var managedHookNames = []string{
-	"prepare-commit-msg",
-	"post-commit",
-}
 
 var managedTrailerKeys = []string{
 	"Assisted-by",
@@ -61,12 +57,17 @@ type Repo struct {
 	TopLevel     string
 	GitDir       string
 	GitCommonDir string
+	GitBin       string                              // optional path to real git binary; empty defaults to "git"
 	LookupEnv    func(string) (string, bool)         // optional; nil falls back to os.LookupEnv
+	invokeDir    string                              // original cwd passed to DiscoverTarget
+	gitDirArg    string                              // explicit --git-dir resolved by DiscoverTarget
+	workTreeArg  string                              // explicit --work-tree resolved by DiscoverTarget
 	symlinkFn    func(oldname, newname string) error // unexported test seam; nil falls back to os.Symlink
 }
 
 // CommitRequest describes a `git commit` invocation managed by git-by.
 type CommitRequest struct {
+	PrefixArgs           []string // optional Git top-level args (e.g. -C, -c, --git-dir) placed before -c core.hooksPath=... commit
 	AuthorName           string
 	AuthorEmail          string
 	Trailers             []string // ordered "Key: Value" lines
@@ -77,50 +78,143 @@ type CommitRequest struct {
 	Stderr               io.Writer
 }
 
-// HookScope configures where git-by hooks are installed or uninstalled.
-type HookScope struct {
-	Global    bool
-	BinCmd    string                      // defaults to "git-by" if empty
-	LookupEnv func(string) (string, bool) // optional; nil falls back to os.LookupEnv
+func normalizeGitBin(gitBin string) string {
+	if b := strings.TrimSpace(gitBin); b != "" {
+		return b
+	}
+	return "git"
+}
+
+func (r *Repo) gitBin() string {
+	if r == nil {
+		return "git"
+	}
+	return normalizeGitBin(r.GitBin)
+}
+
+func (r *Repo) repoPrefixArgs() []string {
+	if r == nil {
+		return nil
+	}
+	var args []string
+	if r.gitDirArg != "" {
+		args = append(args, "--git-dir="+r.gitDirArg)
+	}
+	if r.workTreeArg != "" {
+		args = append(args, "--work-tree="+r.workTreeArg)
+	}
+	return args
+}
+
+func (r *Repo) runGitQuery(args ...string) (string, error) {
+	return runGitWithEnv(r.gitBin(), r.WorkDir, r.LookupEnv, appendPrefix(r.repoPrefixArgs(), args...)...)
+}
+
+func appendPrefix(prefix []string, args ...string) []string {
+	if len(prefix) == 0 {
+		return args
+	}
+	out := make([]string, 0, len(prefix)+len(args))
+	out = append(out, prefix...)
+	out = append(out, args...)
+	return out
 }
 
 // Discover resolves Git repository and worktree paths starting at dir.
 func Discover(dir string) (*Repo, error) {
-	if dir == "" {
-		dir = "."
+	return DiscoverWithGitBin(dir, "")
+}
+
+// DiscoverWithGitBin resolves Git repository and worktree paths starting at dir using gitBin.
+func DiscoverWithGitBin(dir, gitBin string) (*Repo, error) {
+	return DiscoverTarget(dir, gitBin, nil, "", "", nil)
+}
+
+// DiscoverTarget resolves a Git repository/worktree from cwd, applying repeatable -C
+// directories in order, optional --git-dir / --work-tree flags, or GIT_DIR / GIT_WORK_TREE
+// environment variables via lookup.
+func DiscoverTarget(cwd, gitBin string, cdDirs []string, gitDirFlag, workTreeFlag string, lookup func(string) (string, bool)) (*Repo, error) {
+	if cwd == "" {
+		cwd = "."
 	}
-	absWorkDir, err := filepath.Abs(dir)
+	originCwd, err := filepath.Abs(cwd)
 	if err != nil {
-		return nil, fmt.Errorf("resolve workdir %q: %w", dir, err)
-	}
-	info, err := os.Stat(absWorkDir)
-	if err != nil {
-		return nil, fmt.Errorf("stat workdir %q: %w", absWorkDir, err)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("workdir %q is not a directory", absWorkDir)
+		return nil, fmt.Errorf("resolve workdir %q: %w", cwd, err)
 	}
 
-	gitDirOut, err := runGit(absWorkDir, "rev-parse", "--git-dir")
+	effectiveDir := originCwd
+	for _, cd := range cdDirs {
+		if cd == "" {
+			continue
+		}
+		if filepath.IsAbs(cd) {
+			effectiveDir = filepath.Clean(cd)
+		} else {
+			effectiveDir = filepath.Clean(filepath.Join(effectiveDir, cd))
+		}
+	}
+
+	info, err := os.Stat(effectiveDir)
+	if err != nil {
+		return nil, fmt.Errorf("stat workdir %q: %w", effectiveDir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("workdir %q is not a directory", effectiveDir)
+	}
+
+	var prefixArgs []string
+	var resolvedGitDirArg, resolvedWorkTreeArg string
+	if gd := strings.TrimSpace(gitDirFlag); gd != "" {
+		resolvedGitDirArg = resolveFlagPath(effectiveDir, originCwd, gd)
+		prefixArgs = append(prefixArgs, "--git-dir="+resolvedGitDirArg)
+	}
+	if wt := strings.TrimSpace(workTreeFlag); wt != "" {
+		resolvedWorkTreeArg = resolveFlagPath(effectiveDir, originCwd, wt)
+		prefixArgs = append(prefixArgs, "--work-tree="+resolvedWorkTreeArg)
+	}
+
+	bin := normalizeGitBin(gitBin)
+	gitDirOut, err := runGitWithEnv(bin, effectiveDir, lookup, appendPrefix(prefixArgs, "rev-parse", "--git-dir")...)
 	if err != nil {
 		return nil, err
 	}
-	commonDirOut, err := runGit(absWorkDir, "rev-parse", "--git-common-dir")
+	commonDirOut, err := runGitWithEnv(bin, effectiveDir, lookup, appendPrefix(prefixArgs, "rev-parse", "--git-common-dir")...)
 	if err != nil {
 		return nil, err
 	}
 
 	var topLevel string
-	if topOut, topErr := runGit(absWorkDir, "rev-parse", "--show-toplevel"); topErr == nil && topOut != "" {
-		topLevel = resolveFromDir(absWorkDir, topOut)
+	if topOut, topErr := runGitWithEnv(bin, effectiveDir, lookup, appendPrefix(prefixArgs, "rev-parse", "--show-toplevel")...); topErr == nil && topOut != "" {
+		topLevel = resolveFromDir(effectiveDir, topOut)
 	}
 
 	return &Repo{
-		WorkDir:      absWorkDir,
+		WorkDir:      effectiveDir,
 		TopLevel:     topLevel,
-		GitDir:       resolveFromDir(absWorkDir, gitDirOut),
-		GitCommonDir: resolveFromDir(absWorkDir, commonDirOut),
+		GitDir:       resolveFromDir(effectiveDir, gitDirOut),
+		GitCommonDir: resolveFromDir(effectiveDir, commonDirOut),
+		GitBin:       strings.TrimSpace(gitBin),
+		LookupEnv:    lookup,
+		invokeDir:    originCwd,
+		gitDirArg:    resolvedGitDirArg,
+		workTreeArg:  resolvedWorkTreeArg,
 	}, nil
+}
+
+func resolveFlagPath(effectiveDir, originCwd, raw string) string {
+	if filepath.IsAbs(raw) {
+		return filepath.Clean(raw)
+	}
+	cand := filepath.Clean(filepath.Join(effectiveDir, raw))
+	if effectiveDir != originCwd {
+		if _, err := os.Stat(cand); err != nil {
+			fallback := filepath.Clean(filepath.Join(originCwd, raw))
+			if _, fbErr := os.Stat(fallback); fbErr == nil {
+				return fallback
+			}
+		}
+	}
+	return cand
 }
 
 // GitPath resolves rel inside the repository's or worktree's Git directory via `git rev-parse --git-path`.
@@ -131,11 +225,21 @@ func (r *Repo) GitPath(rel string) (string, error) {
 	if strings.TrimSpace(rel) == "" {
 		return "", errors.New("git: empty relative git path")
 	}
-	out, err := runGit(r.WorkDir, "rev-parse", "--git-path", rel)
+	out, err := r.runGitQuery("rev-parse", "--git-path", rel)
 	if err != nil {
 		return "", err
 	}
 	return resolveFromDir(r.WorkDir, out), nil
+}
+
+// HasMergeHead reports whether MERGE_HEAD exists in this repository or worktree.
+func (r *Repo) HasMergeHead() bool {
+	p, err := r.GitPath("MERGE_HEAD")
+	if err != nil || p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
 }
 
 // SessionPath returns the worktree-local path to `by-session.json`.
@@ -150,31 +254,36 @@ func (r *Repo) lookupEnv(key string) (string, bool) {
 	return os.LookupEnv(key)
 }
 
-// UserIdentity reads user.name and user.email from Git config, falling back to
-// GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL environment variables when unset.
+// UserIdentity resolves the user's author name and email following native Git priority:
+// GIT_AUTHOR_NAME (with any existing git-by attribution suffix stripped) and GIT_AUTHOR_EMAIL
+// take precedence over `git config user.name` and `git config user.email`.
 func (r *Repo) UserIdentity() (Identity, error) {
 	if r == nil || r.WorkDir == "" {
 		return Identity{}, errors.New("git: nil or uninitialized Repo")
 	}
 
-	name, err := r.ConfigGet(false, "user.name")
-	if err != nil {
-		return Identity{}, err
+	var name string
+	if v, ok := r.lookupEnv("GIT_AUTHOR_NAME"); ok && strings.TrimSpace(v) != "" {
+		name = provenance.StripAuthorAttribution(v)
 	}
 	if name == "" {
-		if v, ok := r.lookupEnv("GIT_AUTHOR_NAME"); ok {
-			name = v
+		cfgName, err := r.ConfigGet(false, "user.name")
+		if err != nil {
+			return Identity{}, err
 		}
+		name = cfgName
 	}
 
-	email, err := r.ConfigGet(false, "user.email")
-	if err != nil {
-		return Identity{}, err
+	var email string
+	if v, ok := r.lookupEnv("GIT_AUTHOR_EMAIL"); ok && strings.TrimSpace(v) != "" {
+		email = strings.TrimSpace(v)
 	}
 	if email == "" {
-		if v, ok := r.lookupEnv("GIT_AUTHOR_EMAIL"); ok {
-			email = v
+		cfgEmail, err := r.ConfigGet(false, "user.email")
+		if err != nil {
+			return Identity{}, err
 		}
+		email = cfgEmail
 	}
 
 	return Identity{
@@ -189,7 +298,7 @@ func (r *Repo) HeadAuthorIdentity() (Identity, bool) {
 	if r == nil || r.WorkDir == "" {
 		return Identity{}, false
 	}
-	out, err := runGit(r.WorkDir, "log", "-1", "--format=%an%x00%ae", "HEAD")
+	out, err := r.runGitQuery("log", "-1", "--format=%an%x00%ae", "HEAD")
 	if err != nil {
 		return Identity{}, false
 	}
@@ -207,6 +316,31 @@ func (r *Repo) HeadAuthorIdentity() (Identity, bool) {
 	return ident, true
 }
 
+// HeadAttribution returns the parsed provenance attribution and author identity recorded
+// on HEAD, or (zero, zero, false) on an unborn/empty repository or git log failure.
+func (r *Repo) HeadAttribution() (provenance.CommitAttribution, Identity, bool) {
+	if r == nil || r.WorkDir == "" {
+		return provenance.CommitAttribution{}, Identity{}, false
+	}
+	out, err := r.runGitQuery("log", "-1", "--format=%an%x00%ae%x00%b", "HEAD")
+	if err != nil {
+		return provenance.CommitAttribution{}, Identity{}, false
+	}
+	parts := strings.SplitN(out, "\x00", 3)
+	if len(parts) < 3 {
+		return provenance.CommitAttribution{}, Identity{}, false
+	}
+	ident := Identity{
+		Name:  parts[0],
+		Email: parts[1],
+	}
+	if ident.Name == "" && ident.Email == "" {
+		return provenance.CommitAttribution{}, Identity{}, false
+	}
+	attr := provenance.ParseCommitAttribution(ident.Name, parts[2])
+	return attr, ident, true
+}
+
 // EffectiveHooksDir returns the active hooks directory for this repository/worktree,
 // respecting core.hooksPath (including leading ~/ and relative paths).
 func (r *Repo) EffectiveHooksDir() (string, error) {
@@ -222,6 +356,10 @@ func (r *Repo) EffectiveHooksDir() (string, error) {
 		return filepath.Join(r.GitCommonDir, "hooks"), nil
 	}
 
+	return r.resolveHooksPath(hooksPath)
+}
+
+func (r *Repo) resolveHooksPath(hooksPath string) (string, error) {
 	expanded, err := expandHomeWithLookup(hooksPath, r.LookupEnv)
 	if err != nil {
 		return "", err
@@ -241,6 +379,10 @@ func (r *Repo) EffectiveHooksDir() (string, error) {
 // trailers into msgFile in place using two-pass `git interpret-trailers`.
 // When trailers contains no non-empty entries, it is a no-op.
 func ApplyTrailersToFile(workDir string, msgFile string, trailers []string) error {
+	return applyTrailersToFileWithGitBin("", workDir, msgFile, trailers)
+}
+
+func applyTrailersToFileWithGitBin(gitBin, workDir, msgFile string, trailers []string) error {
 	cleanTrailers := cleanTrailerLines(trailers)
 	if len(cleanTrailers) == 0 {
 		return nil
@@ -256,7 +398,7 @@ func ApplyTrailersToFile(workDir string, msgFile string, trailers []string) erro
 
 	// Pass 1: strip all stale managed AI trailer keys while preserving human trailers and comments.
 	stripArgs := append(stripManagedTrailerArgs(), resolvedMsgFile)
-	if err := runInterpretTrailers(workDir, stripArgs); err != nil {
+	if err := runInterpretTrailers(gitBin, workDir, stripArgs); err != nil {
 		return err
 	}
 
@@ -267,19 +409,29 @@ func ApplyTrailersToFile(workDir string, msgFile string, trailers []string) erro
 		applyArgs = append(applyArgs, "--trailer", t)
 	}
 	applyArgs = append(applyArgs, resolvedMsgFile)
-	return runInterpretTrailers(workDir, applyArgs)
+	return runInterpretTrailers(gitBin, workDir, applyArgs)
 }
 
 // Commit runs `git commit` with ephemeral hook mirroring, trailer injection via prepare-commit-msg,
-// and author identity overrides while leaving committer identity untouched.
+// preserved user locale/TTY env, and author identity overrides while leaving committer identity untouched.
 func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 	if r == nil || r.WorkDir == "" {
 		return 0, errors.New("git: nil or uninitialized Repo")
 	}
 
-	origHooksDir, err := r.EffectiveHooksDir()
-	if err != nil {
-		return 0, err
+	var origHooksDir string
+	if overridePath, hasOverride := extractHooksPathOverride(req.PrefixArgs, r.lookupEnv); hasOverride {
+		if strings.TrimSpace(overridePath) != "" {
+			origHooksDir, err = r.resolveHooksPath(overridePath)
+			if err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		origHooksDir, err = r.EffectiveHooksDir()
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	tempHookDir, err := os.MkdirTemp("", "git-by-hooks-*")
@@ -289,48 +441,50 @@ func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 	defer os.RemoveAll(tempHookDir)
 
 	var origPrepareCommitMsg string
-	if entries, readErr := os.ReadDir(origHooksDir); readErr == nil {
-		for _, entry := range entries {
-			name := entry.Name()
-			if strings.HasSuffix(name, ".sample") {
-				continue
-			}
-
-			srcPath := filepath.Join(origHooksDir, name)
-			absSrcPath, absErr := filepath.Abs(srcPath)
-			if absErr != nil {
-				return 0, fmt.Errorf("resolve hook path %q: %w", srcPath, absErr)
-			}
-
-			if name == "prepare-commit-msg" {
-				if info, statErr := os.Stat(absSrcPath); statErr == nil && isHookRunnable(runtime.GOOS, absSrcPath, info) {
-					origPrepareCommitMsg = absSrcPath
+	if origHooksDir != "" {
+		if entries, readErr := os.ReadDir(origHooksDir); readErr == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				if strings.HasSuffix(name, ".sample") {
+					continue
 				}
-				continue
-			}
 
-			dstPath := filepath.Join(tempHookDir, name)
-			info, statErr := os.Stat(absSrcPath)
-			if statErr != nil || !isHookRunnable(runtime.GOOS, absSrcPath, info) {
-				if mirrorErr := mirrorHookEntry(absSrcPath, dstPath, r.symlinkFn); mirrorErr != nil {
-					return 0, fmt.Errorf("mirror hook helper %q: %w", absSrcPath, mirrorErr)
+				srcPath := filepath.Join(origHooksDir, name)
+				absSrcPath, absErr := filepath.Abs(srcPath)
+				if absErr != nil {
+					return 0, fmt.Errorf("resolve hook path %q: %w", srcPath, absErr)
 				}
-				continue
-			}
 
-			forwardScript := renderForwardHookScript(runtime.GOOS, absSrcPath)
-			if writeErr := writeExecutableScript(dstPath, forwardScript); writeErr != nil {
-				return 0, fmt.Errorf("write forwarding hook %q: %w", name, writeErr)
+				if name == "prepare-commit-msg" {
+					if info, statErr := os.Stat(absSrcPath); statErr == nil && isHookRunnable(runtime.GOOS, absSrcPath, info) {
+						origPrepareCommitMsg = absSrcPath
+					}
+					continue
+				}
+
+				dstPath := filepath.Join(tempHookDir, name)
+				info, statErr := os.Stat(absSrcPath)
+				if statErr != nil || !isHookRunnable(runtime.GOOS, absSrcPath, info) {
+					if mirrorErr := mirrorHookEntry(absSrcPath, dstPath, r.symlinkFn); mirrorErr != nil {
+						return 0, fmt.Errorf("mirror hook helper %q: %w", absSrcPath, mirrorErr)
+					}
+					continue
+				}
+
+				forwardScript := renderForwardHookScript(runtime.GOOS, absSrcPath)
+				if writeErr := writeExecutableScript(dstPath, forwardScript); writeErr != nil {
+					return 0, fmt.Errorf("write forwarding hook %q: %w", name, writeErr)
+				}
 			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return 0, fmt.Errorf("read hooks dir %q: %w", origHooksDir, readErr)
 		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return 0, fmt.Errorf("read hooks dir %q: %w", origHooksDir, readErr)
 	}
 
 	cleanTrailers := cleanTrailerLines(req.Trailers)
 
 	if len(cleanTrailers) > 0 || req.ClearManagedTrailers || origPrepareCommitMsg != "" {
-		pcmScript := renderTempPrepareCommitMsg(runtime.GOOS, origPrepareCommitMsg, cleanTrailers, req.ClearManagedTrailers)
+		pcmScript := renderTempPrepareCommitMsg(runtime.GOOS, r.gitBin(), origPrepareCommitMsg, cleanTrailers, req.ClearManagedTrailers)
 		pcmPath := filepath.Join(tempHookDir, "prepare-commit-msg")
 		if writeErr := writeExecutableScript(pcmPath, pcmScript); writeErr != nil {
 			return 0, fmt.Errorf("write temp prepare-commit-msg hook: %w", writeErr)
@@ -339,7 +493,18 @@ func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 
 	hasAmend, hasExplicitAuthor, hasResetAuthor := InspectCommitArgs(req.Args)
 
-	gitArgs := make([]string, 0, 4+len(req.Args))
+	effectivePrefix := req.PrefixArgs
+	cmdDir := r.WorkDir
+	if r.invokeDir != "" && prefixArgsChangeTarget(req.PrefixArgs) {
+		cmdDir = r.invokeDir
+	} else if !prefixArgsHaveRepoTarget(req.PrefixArgs) {
+		if repoPrefix := r.repoPrefixArgs(); len(repoPrefix) > 0 {
+			effectivePrefix = appendPrefix(repoPrefix, req.PrefixArgs...)
+		}
+	}
+
+	gitArgs := make([]string, 0, len(effectivePrefix)+4+len(req.Args))
+	gitArgs = append(gitArgs, effectivePrefix...)
 	gitArgs = append(gitArgs, "-c", "core.hooksPath="+tempHookDir, "commit")
 	if hasAmend && !hasExplicitAuthor && !hasResetAuthor &&
 		(len(cleanTrailers) > 0 || req.ClearManagedTrailers) &&
@@ -348,13 +513,13 @@ func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 	}
 	gitArgs = append(gitArgs, req.Args...)
 
-	cmd := exec.Command("git", gitArgs...)
-	cmd.Dir = r.WorkDir
+	cmd := exec.Command(r.gitBin(), gitArgs...)
+	cmd.Dir = cmdDir
 	cmd.Stdin = req.Stdin
 	cmd.Stdout = req.Stdout
 	cmd.Stderr = req.Stderr
 
-	env := gitEnv(r.LookupEnv)
+	env := gitCommitEnv(r.LookupEnv)
 	env = upsertEnv(env, "GIT_BY_ACTIVE", "1")
 	if req.AuthorName != "" {
 		env = upsertEnv(env, "GIT_AUTHOR_NAME", req.AuthorName)
@@ -364,7 +529,7 @@ func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 	}
 	cmd.Env = env
 
-	runErr := cmd.Run()
+	runErr := runCommitCommand(cmd)
 	if runErr == nil {
 		return 0, nil
 	}
@@ -375,160 +540,105 @@ func (r *Repo) Commit(req CommitRequest) (exitCode int, err error) {
 	return 0, fmt.Errorf("run git commit: %w", runErr)
 }
 
-// InstallHooks installs chain-compatible prepare-commit-msg and post-commit hooks
-// locally for the repository at dir or globally when opts.Global is true.
-func InstallHooks(dir string, opts HookScope) (hooksDir string, err error) {
-	binCmd := strings.TrimSpace(opts.BinCmd)
-	if binCmd == "" {
-		binCmd = "git-by"
+func extractHooksPathOverride(prefixArgs []string, lookup func(string) (string, bool)) (val string, ok bool) {
+	if lookup == nil {
+		lookup = os.LookupEnv
 	}
-
-	hooksDir, err = resolveHookScopeDir(dir, opts.Global, true, opts.LookupEnv)
-	if err != nil {
-		return "", err
-	}
-
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		return "", fmt.Errorf("create hooks dir %q: %w", hooksDir, err)
-	}
-
-	formattedBin := formatBinCmd(binCmd)
-	for _, hookName := range managedHookNames {
-		hookPath := filepath.Join(hooksDir, hookName)
-		origPath := hookPath + ".git-by-orig"
-
-		if _, lstatErr := os.Lstat(hookPath); lstatErr == nil {
-			data, readErr := os.ReadFile(hookPath)
-			isManaged := readErr == nil && strings.Contains(string(data), managedHookMarker)
-			if !isManaged {
-				if err := os.Rename(hookPath, origPath); err != nil {
-					return "", fmt.Errorf("preserve existing hook %q: %w", hookPath, err)
-				}
-			} else {
-				if err := os.Remove(hookPath); err != nil {
-					return "", fmt.Errorf("replace managed hook %q: %w", hookPath, err)
+	for i := 0; i < len(prefixArgs); i++ {
+		tok := prefixArgs[i]
+		switch {
+		case tok == "-c":
+			if i+1 < len(prefixArgs) {
+				i++
+				if k, v, hasEq := splitKeyVal(prefixArgs[i]); hasEq && strings.EqualFold(k, "core.hooksPath") {
+					val, ok = v, true
 				}
 			}
-		} else if !errors.Is(lstatErr, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect hook %q: %w", hookPath, lstatErr)
-		}
-
-		absOrigPath, err := filepath.Abs(origPath)
-		if err != nil {
-			return "", fmt.Errorf("resolve orig hook path %q: %w", origPath, err)
-		}
-
-		script := renderManagedHookScript(runtime.GOOS, absOrigPath, formattedBin, hookName)
-		if err := writeExecutableScript(hookPath, script); err != nil {
-			return "", fmt.Errorf("install hook %q: %w", hookPath, err)
-		}
-	}
-
-	return hooksDir, nil
-}
-
-// UninstallHooks removes git-by managed hooks and restores any preserved .git-by-orig hooks.
-func UninstallHooks(dir string, opts HookScope) (hooksDir string, err error) {
-	hooksDir, err = resolveHookScopeDir(dir, opts.Global, false, opts.LookupEnv)
-	if err != nil {
-		return "", err
-	}
-
-	if _, statErr := os.Stat(hooksDir); errors.Is(statErr, os.ErrNotExist) {
-		return hooksDir, nil
-	} else if statErr != nil {
-		return "", fmt.Errorf("stat hooks dir %q: %w", hooksDir, statErr)
-	}
-
-	for _, hookName := range managedHookNames {
-		hookPath := filepath.Join(hooksDir, hookName)
-		origPath := hookPath + ".git-by-orig"
-
-		if _, lstatErr := os.Lstat(hookPath); lstatErr == nil {
-			data, readErr := os.ReadFile(hookPath)
-			if readErr == nil && strings.Contains(string(data), managedHookMarker) {
-				if err := os.Remove(hookPath); err != nil {
-					return "", fmt.Errorf("remove managed hook %q: %w", hookPath, err)
+		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
+			if k, v, hasEq := splitKeyVal(tok[2:]); hasEq && strings.EqualFold(k, "core.hooksPath") {
+				val, ok = v, true
+			}
+		case tok == "--config-env":
+			if i+1 < len(prefixArgs) {
+				i++
+				if k, envName, hasEq := splitKeyVal(prefixArgs[i]); hasEq && strings.EqualFold(k, "core.hooksPath") && envName != "" {
+					if envVal, found := lookup(envName); found {
+						val, ok = envVal, true
+					}
 				}
-			} else {
-				// Leave unmanaged user hook untouched.
-				continue
 			}
-		} else if !errors.Is(lstatErr, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect hook %q: %w", hookPath, lstatErr)
-		}
-
-		if _, origErr := os.Lstat(origPath); origErr == nil {
-			if err := os.Rename(origPath, hookPath); err != nil {
-				return "", fmt.Errorf("restore original hook %q: %w", hookPath, err)
+		case strings.HasPrefix(tok, "--config-env="):
+			if k, envName, hasEq := splitKeyVal(tok[len("--config-env="):]); hasEq && strings.EqualFold(k, "core.hooksPath") && envName != "" {
+				if envVal, found := lookup(envName); found {
+					val, ok = envVal, true
+				}
 			}
-		} else if !errors.Is(origErr, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect backup hook %q: %w", origPath, origErr)
+		case prefixFlagConsumesNextArg(tok):
+			if i+1 < len(prefixArgs) {
+				i++
+			}
 		}
 	}
-
-	return hooksDir, nil
+	return val, ok
 }
 
-func resolveHookScopeDir(dir string, global bool, configureIfUnset bool, lookup func(string) (string, bool)) (string, error) {
-	if !global {
-		repo, err := Discover(dir)
-		if err != nil {
-			return "", err
-		}
-		repo.LookupEnv = lookup
-		return repo.EffectiveHooksDir()
+func splitKeyVal(spec string) (key, val string, ok bool) {
+	eq := strings.IndexByte(spec, '=')
+	if eq <= 0 {
+		return "", "", false
 	}
-
-	home, err := resolveHomeDir(lookup)
-	if err != nil {
-		return "", err
-	}
-
-	var cmdDir string
-	if dir != "" {
-		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
-			cmdDir = dir
-		}
-	}
-
-	configured, err := gitConfigGetWithEnv(cmdDir, true, "core.hooksPath", lookup)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(configured) != "" {
-		expanded, err := expandHomeWithBase(configured, home)
-		if err != nil {
-			return "", err
-		}
-		if filepath.IsAbs(expanded) {
-			return filepath.Clean(expanded), nil
-		}
-		return filepath.Clean(filepath.Join(home, expanded)), nil
-	}
-
-	defaultGlobalHooks := filepath.Join(home, ".config", "git", "hooks")
-	if configureIfUnset {
-		if err := os.MkdirAll(defaultGlobalHooks, 0o755); err != nil {
-			return "", fmt.Errorf("create global hooks dir %q: %w", defaultGlobalHooks, err)
-		}
-		if _, err := runGitWithEnv(cmdDir, lookup, "config", "--global", "core.hooksPath", defaultGlobalHooks); err != nil {
-			return "", fmt.Errorf("configure global core.hooksPath: %w", err)
-		}
-	}
-	return defaultGlobalHooks, nil
+	return strings.TrimSpace(spec[:eq]), spec[eq+1:], true
 }
 
-func runGit(dir string, args ...string) (string, error) {
-	return runGitWithEnv(dir, nil, args...)
+func prefixFlagConsumesNextArg(tok string) bool {
+	switch tok {
+	case "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--list-cmds":
+		return true
+	default:
+		return false
+	}
 }
 
-func runGitWithEnv(dir string, lookup func(string) (string, bool), args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
+func prefixArgsChangeTarget(prefixArgs []string) bool {
+	for i := 0; i < len(prefixArgs); i++ {
+		tok := prefixArgs[i]
+		switch {
+		case tok == "-C", strings.HasPrefix(tok, "-C") && len(tok) > 2:
+			return true
+		case tok == "--git-dir", strings.HasPrefix(tok, "--git-dir="),
+			tok == "--work-tree", strings.HasPrefix(tok, "--work-tree="):
+			return true
+		case tok == "-c", tok == "--config-env", prefixFlagConsumesNextArg(tok):
+			if i+1 < len(prefixArgs) {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func prefixArgsHaveRepoTarget(prefixArgs []string) bool {
+	for i := 0; i < len(prefixArgs); i++ {
+		tok := prefixArgs[i]
+		switch {
+		case tok == "--git-dir", strings.HasPrefix(tok, "--git-dir="),
+			tok == "--work-tree", strings.HasPrefix(tok, "--work-tree="):
+			return true
+		case tok == "-c", tok == "--config-env", prefixFlagConsumesNextArg(tok):
+			if i+1 < len(prefixArgs) {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func runGitWithEnv(gitBin, dir string, lookup func(string) (string, bool), args ...string) (string, error) {
+	cmd := exec.Command(normalizeGitBin(gitBin), args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = gitEnv(lookup)
+	cmd.Env = gitQueryEnv(lookup)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -542,42 +652,43 @@ func runGitWithEnv(dir string, lookup func(string) (string, bool), args ...strin
 	return strings.TrimRight(stdout.String(), "\r\n"), nil
 }
 
-func gitConfigGet(dir string, global bool, key string) (string, error) {
-	val, _, err := gitConfigGetWithEnvRaw(dir, global, key, nil)
+func gitConfigGetWithEnv(gitBin, dir string, prefixArgs []string, global bool, key string, lookup func(string) (string, bool)) (string, error) {
+	val, _, err := gitConfigGetWithEnvRaw(gitBin, dir, prefixArgs, global, key, lookup)
 	return val, err
 }
 
-func gitConfigGetWithEnv(dir string, global bool, key string, lookup func(string) (string, bool)) (string, error) {
-	val, _, err := gitConfigGetWithEnvRaw(dir, global, key, lookup)
-	return val, err
-}
-
-func gitConfigGetWithEnvRaw(dir string, global bool, key string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
-	args := make([]string, 0, 4)
+func gitConfigGetWithEnvRaw(gitBin, dir string, prefixArgs []string, global bool, key string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
+	args := make([]string, 0, len(prefixArgs)+4)
+	if !global {
+		args = append(args, prefixArgs...)
+	}
 	args = append(args, "config")
 	if global {
 		args = append(args, "--global")
 	}
 	args = append(args, "--get", key)
-	return runGitConfigGet(dir, args, lookup)
+	return runGitConfigGet(gitBin, dir, args, lookup)
 }
 
-func gitConfigGetBoolWithEnvRaw(dir string, global bool, key string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
-	args := make([]string, 0, 5)
+func gitConfigGetBoolWithEnvRaw(gitBin, dir string, prefixArgs []string, global bool, key string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
+	args := make([]string, 0, len(prefixArgs)+5)
+	if !global {
+		args = append(args, prefixArgs...)
+	}
 	args = append(args, "config")
 	if global {
 		args = append(args, "--global")
 	}
 	args = append(args, "--bool", "--get", key)
-	return runGitConfigGet(dir, args, lookup)
+	return runGitConfigGet(gitBin, dir, args, lookup)
 }
 
-func runGitConfigGet(dir string, args []string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
-	cmd := exec.Command("git", args...)
+func runGitConfigGet(gitBin, dir string, args []string, lookup func(string) (string, bool)) (val string, isSet bool, err error) {
+	cmd := exec.Command(normalizeGitBin(gitBin), args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
-	cmd.Env = gitEnv(lookup)
+	cmd.Env = gitQueryEnv(lookup)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -736,27 +847,6 @@ func renderForwardHookScript(goos, absSrcPath string) string {
 	return "#!/bin/sh\nexec " + execPath + " \"$@\"\n"
 }
 
-func renderManagedHookScript(goos, absOrigPath, formattedBin, hookName string) string {
-	origPath := shellQuote(hookExecPath(goos, absOrigPath))
-	var sb strings.Builder
-	sb.WriteString("#!/bin/sh\n")
-	sb.WriteString(managedHookMarker + "\n")
-	if goos == "windows" {
-		sb.WriteString("if [ -x " + origPath + " ]; then\n")
-		sb.WriteString("\t" + origPath + " \"$@\" || exit $?\n")
-		sb.WriteString("elif [ -s " + origPath + " ]; then\n")
-		sb.WriteString("\tsh " + origPath + " \"$@\" || exit $?\n")
-		sb.WriteString("fi\n")
-	} else {
-		sb.WriteString("if [ -x " + origPath + " ]; then\n")
-		sb.WriteString("\t" + origPath + " \"$@\" || exit $?\n")
-		sb.WriteString("fi\n")
-	}
-	sb.WriteString("[ \"${GIT_BY_ACTIVE:-}\" = \"1\" ] && exit 0\n")
-	sb.WriteString("exec " + formattedBin + " hook run " + hookName + " \"$@\"\n")
-	return sb.String()
-}
-
 func cleanTrailerLines(trailers []string) []string {
 	if len(trailers) == 0 {
 		return nil
@@ -780,8 +870,8 @@ func stripManagedTrailerArgs() []string {
 	return args
 }
 
-func runInterpretTrailers(workDir string, args []string) error {
-	cmd := exec.Command("git", args...)
+func runInterpretTrailers(gitBin, workDir string, args []string) error {
+	cmd := exec.Command(normalizeGitBin(gitBin), args...)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
@@ -795,7 +885,18 @@ func runInterpretTrailers(workDir string, args []string) error {
 	return nil
 }
 
-func renderTempPrepareCommitMsg(goos, origPrepareCommitMsg string, cleanTrailers []string, clearManaged bool) string {
+func gitCmdForHook(goos, gitBin string) string {
+	b := strings.TrimSpace(gitBin)
+	if b == "" || b == "git" {
+		return "git"
+	}
+	if filepath.IsAbs(b) || strings.ContainsAny(b, `/\`) {
+		return shellQuote(hookExecPath(goos, b))
+	}
+	return shellQuote(b)
+}
+
+func renderTempPrepareCommitMsg(goos, gitBin, origPrepareCommitMsg string, cleanTrailers []string, clearManaged bool) string {
 	var sb strings.Builder
 	sb.WriteString("#!/bin/sh\n")
 	if origPrepareCommitMsg != "" {
@@ -811,8 +912,9 @@ func renderTempPrepareCommitMsg(goos, origPrepareCommitMsg string, cleanTrailers
 		}
 	}
 	if len(cleanTrailers) > 0 || clearManaged {
+		gitCmd := gitCmdForHook(goos, gitBin)
 		var stripCmd strings.Builder
-		stripCmd.WriteString("git")
+		stripCmd.WriteString(gitCmd)
 		for _, arg := range stripManagedTrailerArgs() {
 			stripCmd.WriteByte(' ')
 			if strings.HasSuffix(arg, ":") {
@@ -825,7 +927,7 @@ func renderTempPrepareCommitMsg(goos, origPrepareCommitMsg string, cleanTrailers
 			sb.WriteString("exec " + stripCmd.String() + " \"$1\"\n")
 		} else {
 			sb.WriteString(stripCmd.String() + " \"$1\" || exit $?\n")
-			sb.WriteString("exec git interpret-trailers --in-place --if-exists replace")
+			sb.WriteString("exec " + gitCmd + " interpret-trailers --in-place --if-exists replace")
 			for _, t := range cleanTrailers {
 				sb.WriteString(" --trailer ")
 				sb.WriteString(shellQuote(t))
@@ -997,20 +1099,12 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func formatBinCmd(binCmd string) string {
-	if !strings.ContainsAny(binCmd, " \t") {
-		return shellQuote(binCmd)
-	}
-	if info, err := os.Stat(binCmd); err == nil && !info.IsDir() {
-		return shellQuote(binCmd)
-	}
-	return binCmd
-}
-
 var lookupForwardedEnvKeys = []string{
 	"HOME",
 	"USERPROFILE",
 	"XDG_CONFIG_HOME",
+	"GIT_DIR",
+	"GIT_WORK_TREE",
 	"GIT_CONFIG_GLOBAL",
 	"GIT_CONFIG_SYSTEM",
 	"GIT_CONFIG_NOSYSTEM",
@@ -1025,7 +1119,9 @@ var lookupForwardedEnvKeys = []string{
 	"GIT_COMMITTER_EMAIL",
 }
 
-func gitEnv(lookup func(string) (string, bool)) []string {
+// gitQueryEnv constructs the environment for internal read-only Git plumbing
+// commands (rev-parse, log, config, blame), pinning LC_ALL=C and GIT_TERMINAL_PROMPT=0.
+func gitQueryEnv(lookup func(string) (string, bool)) []string {
 	env := append([]string(nil), os.Environ()...)
 	env = upsertEnv(env, "GIT_TERMINAL_PROMPT", "0")
 	env = upsertEnv(env, "LC_ALL", "C")
@@ -1033,6 +1129,27 @@ func gitEnv(lookup func(string) (string, bool)) []string {
 		return env
 	}
 	for _, key := range lookupForwardedEnvKeys {
+		if val, ok := lookup(key); ok {
+			env = upsertEnv(env, key, val)
+		}
+	}
+	return env
+}
+
+// gitCommitEnv constructs the environment for user-facing Repo.Commit execution,
+// preserving the caller's original LC_ALL, LANG, and GIT_TERMINAL_PROMPT so
+// interactive editors (e.g. Vim UTF-8) and pre-commit hooks remain unaffected.
+func gitCommitEnv(lookup func(string) (string, bool)) []string {
+	env := append([]string(nil), os.Environ()...)
+	if lookup == nil {
+		return env
+	}
+	for _, key := range lookupForwardedEnvKeys {
+		if val, ok := lookup(key); ok {
+			env = upsertEnv(env, key, val)
+		}
+	}
+	for _, key := range []string{"LC_ALL", "LANG", "GIT_TERMINAL_PROMPT"} {
 		if val, ok := lookup(key); ok {
 			env = upsertEnv(env, key, val)
 		}

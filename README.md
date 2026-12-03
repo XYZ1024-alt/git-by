@@ -2,7 +2,7 @@
 
 # `git-by`
 
-**Cryptographically clean, worktree-safe AI provenance for Git & multi-agent workflows.**
+**Zero-agent-intrusion `$PATH` Git shim and passive provenance probes for multi-agent workflows.**
 
 [![Go Version](https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Stdlib)-3fb950?style=flat-square)](#overview)
@@ -12,7 +12,7 @@
 
 **English** · [**简体中文**](./README.zh-CN.md)
 
-[Overview](#overview) · [Installation](#installation) · [Quick Start](#quick-start) · [Workflows](#workflows) · [Specification](#provenance-specification) · [CLI Reference](#cli-reference)
+[Overview](#overview) · [Installation](#installation) · [Quick Start](#quick-start) · [Passive Probe](#passive-probe--multi-session-isolation) · [Workflows](#workflows) · [Specification](#provenance-specification) · [CLI Reference](#cli-reference--configuration) · [Boundaries](#coverage--security-boundaries)
 
 <br />
 
@@ -24,7 +24,7 @@
 
 ## Overview
 
-`git-by` is a zero-dependency pure-Go Git subcommand (`git by`) that records multi-agent AI contributions **before** Git computes the commit hash and cryptographic signature.
+`git-by` is a zero-dependency, pure-Go (`CGO_ENABLED=0`) **`$PATH` Git wrapper (shim) + passive process/session probe + native `git by` CLI**. It records AI provenance **before** Git computes the commit hash and cryptographic signature — while agents and developers keep running plain `git commit`.
 
 ```text
 $ git log -1 --format=fuller
@@ -44,26 +44,28 @@ CommitDate: Wed Nov 25 21:40:12 2026 +0800
     X-Agent-Harness: pi@1.0.0
 ```
 
-- **Signature & Identity Safe** — Passes `GIT_AUTHOR_NAME` in memory and injects trailers via `prepare-commit-msg` in a single commit pass. Never runs `post-commit --amend`, never touches `.git/config`, never invents fake `Co-authored-by` bot emails, and keeps **GPG/SSH signatures (`-S`)** and **GitHub green contribution squares** 100% intact.
-- **Worktree-Isolated Multi-Agent Relay** — Tracks 5 distinct roles (`orchestrator`, `planner`, `implementer`, `reviewer`, `committer`), harness, and tools per worktree (`by-session.json`). Parallel `git worktree` agents never collide, and failed `pre-commit` hooks preserve staged provenance for retry.
-- **One-Command Agent Onboarding** — `git by setup` auto-detects and configures **30 mainstream coding agents & AI IDEs** idempotently.
-- **Streaming Analytics & Adaptive SVG Card** — `git by stats` analyzes Human vs. AI commits and LOC in constant memory, outputting terminal dashboards, JSON, or Light/Dark adaptive SVG cards.
+- **Zero System-Prompt Overhead & Zero Model Hallucination** — No rules injected into system prompts, zero wasted context tokens, and zero hallucinated model IDs. Provenance is inferred directly from runtime process ancestry, verified environment fingerprints, and session logs.
+- **Zero Agent Config Intrusion** — Never writes into `~/.claude/`, `~/.codex/`, `.cursorrules`, or any AI agent's configuration directory. A single `~/.git-by/shims/git` binary covers every CLI agent and AI IDE uniformly.
+- **Transparent Script & Makefile Penetration** — Plain `git commit` invoked inside shell scripts, Makefiles, build pipelines, or nested CLI agents flows seamlessly through the `$PATH` shim.
+- **100% Intact GPG/SSH Signing & Human GitHub Graph** — Passes `GIT_AUTHOR_NAME` in memory and injects trailers via a transient `prepare-commit-msg` chain in a single commit pass. Never runs `post-commit --amend`, never touches `.git/config`, and never emits fake bot `Co-authored-by` emails.
+- **Strict Fail-Open Safety** — Non-`commit` commands (~99.5% of Git invocations) pass straight through with zero disk I/O. Passive `commit` execution is wrapped in a top-level `recover()` guard: any probe, config, or temp-dir error emits a sanitized single-line warning to `stderr` and falls back to real `git`, ensuring plain `git` never breaks.
+- **Worktree Isolation, Auditing & Streaming Analytics** — Per-worktree `by-session.json` (12h default TTL), `git by log`/`blame`/`check` compliance auditing, and constant-memory `git by stats` terminal dashboards, JSON/Markdown reports, and adaptive Light/Dark SVG cards.
 
 <details>
-<summary><strong>Why not <code>Co-authored-by</code>, <code>post-commit --amend</code>, or <code>.git/config</code> wrappers?</strong></summary>
+<summary><strong>How does the <code>$PATH</code> Git Shim compare to other approaches?</strong></summary>
 
 <br />
 
-| Dimension | `git-by` | Fake `Co-authored-by` | `post-commit --amend` | `.git/config` Mutators | Heavy Daemon / Proxy |
+| Dimension | `git-by` (`$PATH` Shim) | Prompt Rules / Agent Hooks | Fake `Co-authored-by` | `post-commit --amend` | `.git/config` Mutators |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **GPG / SSH Signatures (`-S`)** | **100% Intact** | Intact | **Broken** (rewrites SHA) | Intact | Often broken |
-| **GitHub Contribution Graph** | **100% Human** | Bot account pollution | Preserved | Fragile | Proxy-dependent |
-| **`git worktree` Concurrency** | **Isolated per worktree** | Manual per commit | Shared hook race | **Broken** (shared config) | Heavy sync |
-| **Multi-Agent Granularity** | **5 Roles + Harness + Tools** | Single flat tag | Single flat tag | Author name only | External DB |
-| **Linux Kernel `Assisted-by`** | **Native & Strict** | Violates bot policy | Partial | No trailers | Non-standard |
-| **Failed `pre-commit` Retry** | **Session preserved** | Manual re-entry | Lost / double-amend | **Dirty `.git/config`** | Unpredictable |
-| **Husky / Lefthook Chains** | **`$0`-safe forwarding** | Manual | `post-commit` conflict | N/A | Overrides `hooksPath` |
-| **Runtime Footprint** | **1 static binary (0 deps)** | None | Shell / Node / Python | Shell scripts | Daemon + DB |
+| **System-Prompt Token Cost** | **Zero** | High (every turn) | Prompt-dependent | None | None |
+| **Model-ID Accuracy** | **Runtime facts (zero hallucination)** | LLM self-report drift | Manual / prompt | Manual / prompt | Static only |
+| **Agent Config Writes** | **Zero** | Modifies every agent's files | Prompt edits | Repo hooks | Dirty `.git/config` |
+| **Script / Makefile Penetration** | **Transparent (`$PATH`)** | Bypassed by subshells | Bypassed | Fragile | Global race |
+| **GPG / SSH Signatures (`-S`)** | **100% Intact** | Intact | Intact | **Broken** (rewrites SHA) | Intact |
+| **GitHub Contribution Graph** | **100% Human** | Human | Bot account pollution | Human | Fragile |
+| **Failure Mode** | **Strict Fail-Open** | Silent omission / broken hooks | Manual | Lost / double-amend | **Dirty `.git/config`** |
+| **Runtime Footprint** | **1 static binary (0 deps)** | Per-agent rules/scripts | None | Shell / Node / Python | Shell scripts |
 
 </details>
 
@@ -94,47 +96,104 @@ Prebuilt static binaries (`CGO_ENABLED=0`) for Linux, macOS, and Windows (`amd64
 
 ## Quick Start
 
-### 1. Auto-configure your AI coding agents (Recommended)
+### 1. Install the `$PATH` Git shim (`git by setup`)
 
-Run `git by setup` once after installing. On an interactive terminal, a multi-select picker opens with installed agents pre-checked (`Space` to toggle, `Enter` to install); pass `-y` in scripts/CI to configure detected agents directly without creating folders for uninstalled tools:
-
-```text
-$ git by setup
-git-by setup (global)
-  ↑/↓ move · Space select · a toggle all · Enter install · q/Esc cancel
-
-  > [x] Antigravity (agy)          ~/.gemini/config/rules/git-by.md      detected
-    [x] Pi Agent (pi)              ~/.pi/agent/APPEND_SYSTEM.md          detected
-    [x] Claude Code (claude)       ~/.claude/rules/git-by.md             detected
-    [ ] Codex (codex)              ~/.codex/AGENTS.md                    not detected
-    [ ] Cursor (cursor)            ~/.cursorrules                        not detected
-    ... (30 mainstream harnesses supported)
-```
-
-Once configured, your agents will automatically record roles and commit via `git by`.
-
-### 2. Or use `git by` directly from the terminal
+Run `git by setup` once after installing:
 
 ```bash
-# Stage AI roles during development
-git by set plan openai/gpt-6.2-astra --harness claude-code@1.0.24
-git by set impl anthropic/claude-sonnet-5.5 --tool go-test --tool golangci-lint
-
-# Preview resolved Git Author, Committer, and Trailers
-git by status
-
-# Commit (all native git commit flags pass through: -m, -am, -S, --amend, -- <paths>)
-git add .
-git by commit -S -m "feat: add worktree-isolated session store"
+git by setup
 ```
+
+`git by setup` deploys `~/.git-by/shims/git` (`%USERPROFILE%\.git-by\shims\git.exe` on Windows, overridable via `GIT_BY_HOME`) and idempotently prepends it to `$PATH` using a managed `# >>> git-by initialize >>>` block:
+
+| Platform | Default `git by setup` Targets (No Admin Needed) | Notes |
+| :--- | :--- | :--- |
+| **macOS** | `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.bashrc` (if present), `~/.config/fish/conf.d/git-by.fish` | Re-promotes the shim *after* `/etc/zprofile`'s `path_helper` reorders `/usr/bin`; symlinks to stable `$PATH` `git-by` (Homebrew-safe). |
+| **Linux** | `~/.zshenv`, `~/.profile`, `~/.bashrc`, `~/.config/fish/conf.d/git-by.fish`, `~/.config/environment.d/10-git-by.conf` | `environment.d` propagates the shim into systemd desktop & IDE sessions. |
+| **Windows** | PowerShell 7 & Windows PowerShell 5.1 `$PROFILE`, Git Bash (`~/.bashrc`, `~/.bash_profile`) | No admin privileges required; uses atomic copy + version stamp with NTFS rename-aside to avoid self-locking. |
+
+> **Windows `Machine PATH` & Optional `--system`:** Windows constructs process `PATH` in fixed `Machine PATH + User PATH` order, and Git for Windows installs into `Machine PATH` (`C:\Program Files\Git\cmd`), so writing `HKCU\Environment\Path` cannot precede system Git. By default, `git by setup` prepends via shell profiles (zero overhead for background non-profile processes). If you also want shim coverage for `pwsh -NoProfile`, direct `CreateProcess("git")` spawns, or desktop GUI buttons, run **`git by setup --system`** from an elevated Administrator terminal to prepend `%USERPROFILE%\.git-by\shims` to `Machine PATH`.
+
+After initial setup:
+
+1. Open a new terminal (or run `hash -r` in your current shell to clear cached `git` lookup) and **restart already-running IDEs / agents** so they inherit the updated `$PATH`.
+2. Verify everything is wired up cleanly:
+
+```bash
+git by doctor     # verify shim precedence, version sync, real git, and active probe
+git by status     # inspect live passive probe, staged session, and preview Author/Trailers
+```
+
+### 2. Commit as usual with plain `git commit`
+
+Once the shim is active, neither you nor your AI coding agents need special commit commands:
+
+```bash
+# Inside Claude Code, Codex, Gemini CLI, Cursor, Antigravity, scripts, or Makefiles:
+git add .
+git commit -S -m "feat(auth): enforce PKCE S256 verification"
+# -> Automatically attributed from the active agent context with GPG/SSH signing intact!
+
+# Inside a plain human terminal (no AI harness or staged session):
+git commit -m "chore: update dependencies"
+# -> Passes straight through to real git with zero modification.
+```
+
+Need to bypass attribution for a single commit or an entire repository?
+
+```bash
+git commit --no-by -m "chore: manual hotfix"   # strip --no-by and pass straight to real git
+GIT_BY_DISABLE=1 git commit -m "..."           # process-level bypass before any arg parsing
+git config by.enabled false                    # disable passive shim for the current repo
+```
+
+---
+
+## Passive Probe & Multi-Session Isolation
+
+When `shims/git` intercepts `git commit` (or a non-`!` Git alias expanding to `commit`, such as `alias.ci = commit`), it resolves AI provenance through an **8-level waterfall** (highest priority first):
+
+1. **Explicit CLI flags** — `git by commit --impl ...` (explicit invocation only).
+2. **`GIT_BY_*` environment variables** — sanitized tokens overriding session and probe values.
+3. **Non-expired worktree `by-session.json`** — staged via `git by set`, checked against `by.sessionTTL` (default **`12h`**).
+4. **Active harness `*_MODEL` environment variables** — scoped strictly to the detected harness (`ANTHROPIC_MODEL` / `CLAUDE_MODEL` for `claude-code`, `CODEX_MODEL` / `OPENAI_MODEL` for `codex`, `GEMINI_MODEL` for `gemini-cli`, `OPENCODE_MODEL` for `opencode`, `PI_MODEL` for `pi`, `AIDER_MODEL` for `aider`).
+5. **Nearest ancestor CLI `--model` / `-m` flag** — extracted zero-CGO from the matched agent's OS process command line.
+6. **Exact `SESSION_ID` / `THREAD_ID` reverse-window tail lookup** — reads up to `4 MiB` backwards in `64 KiB` chunks only when an exact unique session key is present:
+   - `claude-code` (`CLAUDE_CODE_SESSION_ID`): `~/.claude/projects/*/<uuid>.jsonl` (latest `assistant` `message.model`).
+   - `codex` (`CODEX_THREAD_ID`): `$CODEX_HOME/sessions/*/*/*/rollout-*-<uuid>.jsonl` (latest `turn_context.payload.model`).
+   - `opencode` (`OPENCODE_SESSION_ID`): pure-JSON session metadata (silently skips SQLite `opencode.db` to stay zero-dependency).
+   - **Strict multi-session isolation:** when no unique session ID is available, `git-by` **never** guesses by scanning directories by `mtime`, eliminating cross-tab contamination.
+7. **Sanitized public static config fallback** — bounded to `64 KiB` (repo-local before user-global: `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude/settings.json`, `$CODEX_HOME/config.toml` / `~/.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, `.aider.conf.yml`). Every untrusted value must pass the strict token allowlist (`[A-Za-z0-9._:+/@-]`, max `128` bytes, rejecting whitespace, `\r`/`\n`, `<>`, and control characters) or it is dropped to prevent Author/Trailer injection from untrusted cloned repos.
+8. **Harness-only fallback** — when an agent/IDE (such as Antigravity, Cursor, or Windsurf) exposes no dynamic model ID, `git-by` emits `Author: <Name> by <harness>`, `Assisted-by: <harness>`, and `X-Agent-Harness: <harness>` without fabricating `X-Agent-Implementer`.
+
+### Innermost-Agent-Wins & Commit Safety Guards
+
+- **Innermost-Agent-Wins (Nesting Isolation):** The probe walks the ancestor process chain from `git` upward (Linux `/proc`, macOS `sysctl`/`kinfo_proc`, Windows Toolhelp32 + PEB), verifying `parent.StartTime <= child.StartTime` at every hop to stop immediately on PID reuse, and de-tainting detached `tmux`/`screen`/`zellij` multiplexers. The **closest** matched agent wins exclusively — e.g. running `claude` inside Antigravity's integrated terminal (`git → bash → claude → pwsh → language_server → Antigravity`) locks onto `claude-code` and ignores outer `ANTIGRAVITY_AGENT=1`.
+- **Zero Secret Leakage:** `git by status`, `git by doctor`, and stderr diagnostics only print matched environment variable **keys** (e.g. `env:CLAUDE_CODE_SESSION_ID`), never raw environment values.
+- **Merge, Reuse & `--amend` Safety:**
+  - Skips merge conflict commits (`MERGE_HEAD` present) and `-C`/`-c` message-reuse commits.
+  - Read-only previews (`-h`, `--help`, `--dry-run`, `--short`, `--porcelain`, `--long`) pass straight through without clearing `by-session.json`.
+  - On `--amend`, if `HEAD`'s author email differs from your `user.email` (e.g., editing a teammate's commit during `git rebase -i`), `git-by` **refuses to rewrite the original author's name**. On same-author `--amend`, concrete `X-Agent-*` models already on `HEAD` are preserved instead of downgrading to harness-only.
+  - Expired `by-session.json` entries (> `by.sessionTTL`) are ignored by the passive shim with a one-line `stderr` note and left intact until you run `git by clear` or explicit `git by commit`.
+
+<details>
+<summary><strong>View passively recognized CLI agents, AI IDEs, and editor extensions</strong></summary>
+
+<br />
+
+- **CLI Agents (16):** Claude Code (`claude-code`), OpenAI Codex (`codex`), Gemini CLI (`gemini-cli`), OpenCode (`opencode`), Pi Agent (`pi`), Oh My Pi (`omp`), Aider (`aider`), Goose (`goose`), Crush (`crush`), Factory Droid (`droid`), Amp (`amp`), Qwen Code (`qwen-code`), Kimi Code (`kimi-code`), DeepSeek Harness (`dsh`), OpenHands (`openhands`), Hermes Agent (`hermes`).
+- **AI-Native IDEs (5):** Antigravity (`antigravity`), Cursor (`cursor`), Windsurf (`windsurf`), Trae (`trae`), Kiro (`kiro`).
+- **VS Code / JetBrains Extension-ID Gated Harnesses (6):** Cline (`cline`), Roo Code (`roo-code`), Kilo Code (`kilocode`), GitHub Copilot (`copilot`), Continue (`continue`), Augment (`augment`) — matched only when the extension ID is present in the ancestor process tree so plain VS Code / JetBrains terminals remain clean human environments.
+
+</details>
 
 ---
 
 ## Workflows
 
-### Multi-Agent Relay (`set` → `status` → `commit`)
+### Multi-Agent Relay (`set` / `unset` / `status` / `clear` / `commit`)
 
-Each worktree stores its session atomically at `$(git rev-parse --git-path by-session.json)`:
+For multi-model orchestration where multiple roles contribute before a commit, stage per-worktree state in `$(git rev-parse --git-path by-session.json)` (isolated across parallel `git worktree` checkouts):
 
 ```bash
 git by set orch anthropic/claude-opus-5.5 --harness pi@1.0.0
@@ -143,8 +202,8 @@ git by set impl openai/gpt-6-astra --tool go-test
 git by set impl anthropic/claude-sonnet-5.5 --tool golangci-lint # appends & deduplicates
 git by set rev  google/gemini-4-carbon
 
-git by status                                                    # preview before committing
-git by commit -m "feat(engine): add zero-amend hook forwarding"  # clears session on exit 0
+git by status                                                    # inspect probe + staged session
+git commit -m "feat(engine): add zero-amend hook forwarding"     # shim injects & clears session on exit 0
 ```
 
 | Role | Aliases | Behavior |
@@ -155,75 +214,54 @@ git by commit -m "feat(engine): add zero-amend hook forwarding"  # clears sessio
 | `reviewer` | `rev` | Scalar — replaces previous value |
 | `committer` | `commit` | Scalar — auto-omitted from trailers when identical to the sole `implementer` |
 
-Use `git by clear` at any time to discard staged metadata in the current worktree.
+Use `git by unset <role|harness|tools>` (or `git by unset --tool <name>`) to remove a single field, or `git by clear` to discard the entire staged session.
 
-### Stateless One-Liners, Env Vars & Amending
+### Stateless One-Liners, Env Vars & Explicit `git by commit`
 
-For single-shot commits, CI pipelines, or container sandboxes, pass flags directly or export `GIT_BY_*` variables.  
-**Merge Precedence:** `by-session.json` < `GIT_BY_*` env vars < `git by commit` flags.
+When you want strict error validation (e.g., in CI) or explicit flag overrides:
 
 ```bash
 # Stateless one-liner
 git by commit --impl anthropic/claude-sonnet-5.5 --plan openai/gpt-6.2-astra --tool vitest -am "feat: PKCE verifier"
 
-# Environment variable configuration
+# Environment variables (work with both plain 'git commit' via shim and 'git by commit')
 export GIT_BY_IMPLEMENTER="openai/gpt-6-astra,anthropic/claude-sonnet-5.5"
-export GIT_BY_HARNESS="agy@2.0"
+export GIT_BY_HARNESS="antigravity@2.0"
 export GIT_BY_TOOLS="go-test,golangci-lint"
-git by commit -m "refactor: extract trailer encoder"
+git commit -m "refactor: extract trailer encoder"
 
-# Amend cleanly (preserves original author, refreshes managed trailers without duplicates)
-git by commit --impl anthropic/claude-sonnet-5.5 --amend --no-edit
+# Keep original human Author name while still writing canonical trailers
+git by commit --trailers-only -m "fix: preserve human author line"
 
-# Strip AI author suffix and managed trailers from an existing commit
+# Strip managed AI trailers and author attribution suffix from an existing commit
 git by commit --clear-trailers --amend --no-edit
 ```
 
-### Agent Rule Management (`setup` & `prompt`)
-
-`git by setup` manages an idempotent `<!-- git-by:start --> ... <!-- git-by:end -->` block across global or repository rule files, tailoring `--harness <name>` per tool:
+### History Query, Line Blame & CI Policy Auditing (`log`, `blame`, `check`)
 
 ```bash
-git by setup                              # Interactive global picker
-git by setup --yes                        # Non-interactive auto-detect
-git by setup --project                    # Repository scope (AGENTS.md, CLAUDE.md, etc.)
-git by setup --agent agy,claude,cursor    # Target specific harnesses directly
-git by setup --dry-run                    # Preview changes without writing to disk
-git by setup --uninstall                  # Cleanly remove rules (alias: --remove)
+# Filter commit history by AI roles, harness, or verification tools (forwards native git log flags)
+git by log --ai --oneline -n 20
+git by log --impl claude-sonnet-5.5 --harness claude-code --stat
+git by log --human --since "30 days ago"
 
-git by prompt >> custom-agent-rules.md    # Print raw rule block to stdout (alias: init-skill)
+# Line-by-line Human vs AI provenance blame
+git by blame -L 1,60 cmd/git-by/main.go
+git by blame --json internal/probe/detect.go
+
+# Enforce team provenance policies in CI (reads optional by.check.* git config keys)
+git by check --strict origin/main..HEAD
+git by check --require-reviewer --allow-provider anthropic,openai --require-tool go-test --json
 ```
 
-<details>
-<summary><strong>View all 30 supported agent harnesses & custom directory env vars</strong></summary>
-
-<br />
-
-- **CLI Harnesses (17):** Antigravity (`agy`), Claude Code (`claude`), OpenAI Codex (`codex`), Gemini CLI (`gemini`), OpenCode (`opencode`), Pi Agent (`pi`), Oh My Pi (`omp`), DeepSeek Harness (`dsh`), Factory Droid (`droid`), Amp (`amp`), Goose (`goose`), Crush (`crush`), Qwen Code (`qwen`), Kimi Code (`kimi`), Aider (`aider`), OpenHands (`openhands`), Hermes Agent (`hermes`)
-- **AI IDEs & Editor Extensions (13):** Cursor (`cursor`), Windsurf (`windsurf`), GitHub Copilot (`copilot`), Cline (`cline`), Roo Code (`roo`), Kilo Code (`kilo`), Kiro (`kiro`), Continue (`continue`), Trae (`trae`), Augment (`augment`), CodeBuddy (`codebuddy`), JetBrains Junie (`junie`), Zed (`zed`)
-- **Custom Home Overrides:** Honors `$PI_CODING_AGENT_DIR`, `$OMP_CODING_AGENT_DIR`, `$CODEX_HOME`, `$COPILOT_HOME`, `$CLINE_DIR`, `$DSH_HOME`, `$KIMI_CODE_HOME`, and `$HERMES_HOME`.
-
-</details>
-
-### Sense-Free Hook Mode (`hook`)
-
-Prefer running plain `git commit` (or committing from an IDE GUI) while still injecting trailers from `by-session.json` / `GIT_BY_*` and clearing the session afterward?
+### Streaming Analytics & Adaptive SVG Cards (`stats`)
 
 ```bash
-git by hook install             # Current repository (compatible with core.hooksPath, Husky, Lefthook)
-git by hook install --global    # Global hooks (~/.config/git/hooks)
-git by hook uninstall           # Remove git-by snippet while keeping existing custom hooks intact
-```
-
-> **Note:** Hook mode injects all provenance trailers on plain `git commit` (and skips double-execution during `git by commit`). Use `git by commit` whenever you also want the dynamic `Author: <Name> by <model>` header, as Git locks `GIT_AUTHOR_NAME` before hooks run.
-
-### Analytics & Adaptive SVG Card (`stats`)
-
-```bash
-git by stats                                       # Interactive ANSI terminal dashboard
-git by stats --since "2026-01-01" --top 10         # Filter timeframe & leaderboard depth
-git by stats --since "30 days ago" --json          # Structured JSON for CI / telemetry
-git by stats --badge ./assets/ai-provenance.svg    # Adaptive Light/Dark SVG (--theme auto|dark|light)
+git by stats                                       # ANSI terminal dashboard
+git by stats --since "2026-01-01" --trend week     # weekly AI provenance ratio trend
+git by stats --repos ./api,./web --normalize --format md
+git by stats --badge ./assets/ai-provenance.svg    # adaptive Light/Dark SVG card (--theme auto|dark|light)
+git by stats --shields ./assets/ai-badge.svg       # compact single-line Shields.io SVG badge
 ```
 
 Embed the generated card in Markdown:
@@ -241,64 +279,89 @@ Embed the generated card in Markdown:
 - **Primary model priority:** `Implementer[0] > Planner > Orchestrator > Committer` (provider prefix before the last `/` is stripped: `openai/gpt-6-astra` → `gpt-6-astra`).
 - **Single primary model:** `GIT_AUTHOR_NAME` becomes `<user.name> by <short-model-id>` (e.g., `XYZ1024 by gpt-6-astra`).
 - **Multiple `Implementer` models (`M > 1`):** `GIT_AUTHOR_NAME` becomes `<user.name> by <first-short-model-id> & <M-1> more`.
-- **100% Human Committer & Email:** `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, and `GIT_COMMITTER_EMAIL` remain untouched.
+- **Harness-only fallback (no model ID detected):** `GIT_AUTHOR_NAME` becomes `<user.name> by <harness-base>` (e.g., `XYZ1024 by antigravity`).
+- **Trailers-only mode:** Set `git config by.author off` (or pass `--trailers-only` to `git by commit`) to keep `GIT_AUTHOR_NAME` untouched while still recording trailers.
+- **100% Human Committer & Email:** `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, and `GIT_COMMITTER_EMAIL` are never modified.
 
 ### 2. Canonical Git Trailers
 
-Compatible with Linux Kernel `coding-assistants` guidelines (`Co-authored-by` and `Signed-off-by` are **never** emitted for AI). Non-empty fields are written in strict order:
+Aligned with Linux Kernel `coding-assistants` guidelines (`Co-authored-by` and `Signed-off-by` are **never** emitted for AI). Non-empty trailers are emitted in strict order:
 
 | # | Trailer Key | Format & Rules |
 | :---: | :--- | :--- |
-| 1 | `Assisted-by` | `<harness>:<short-model-id> [tool1] [tool2]` (strips `@version`; omits `<harness>:` or `[tool]` when unset) |
+| 1 | `Assisted-by` | `<harness>:<short-model-id> [tool1] [tool2]` (strips `@version`; emits single-token `<harness>` in Harness-only fallback) |
 | 2 | `X-Agent-Orchestrator` | `<provider/model-id>` — top-level coordinator / router |
 | 3 | `X-Agent-Planner` | `<provider/model-id>` — architecture / plan author |
-| 4 | `X-Agent-Implementer` | `<provider/model-id>, ...` — comma-joined, deduplicated in order |
+| 4 | `X-Agent-Implementer` | `<provider/model-id>, ...` — comma-joined, deduplicated in order (omitted in Harness-only fallback) |
 | 5 | `X-Agent-Reviewer` | `<provider/model-id>` — review / verification model |
 | 6 | `X-Agent-Committer` | `<provider/model-id>` — auto-omitted when identical to the sole `Implementer` |
-| 7 | `X-Agent-Harness` | `<name@version>` — full runtime identifier (e.g., `claude-code@1.0.24`, `pi@1.0.0`) |
+| 7 | `X-Agent-Harness` | `<name[@version]>` — agent runtime identifier (e.g., `claude-code`, `pi@1.0.0`, `antigravity`) |
 
-<details>
-<summary><strong>Architecture & Commit Lifecycle Diagram</strong></summary>
-
-<br />
+### 3. Runtime Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Worktree["Per-Worktree Isolated State"]
-        S["by-session.json<br/>(git rev-parse --git-path)"]
-        E["GIT_BY_* Env Vars"]
-        F["CLI Flags (--impl, --plan)"]
-    end
+flowchart TD
+    Entry["Process Start: Detect Persona (Unix argv[0] / Windows Exe)"]
+    Entry -->|"git-by"| NativeCLI["git by Subcommand Router (Strict Validation)"]
+    Entry -->|"shims/git"| TopGuard["Top-Level defer recover() Fail-Open Guard"]
 
-    S --> M["Merge Precedence<br/>Session &lt; Env &lt; Flags"]
-    E --> M
-    F --> M
+    TopGuard --> ShortCircuit{"GIT_BY_DISABLE=1, GIT_BY_ACTIVE=1, or SHIM_DEPTH Limit ?"}
+    ShortCircuit -->|"Yes (Zero Arg Parsing)"| FastExec["ExecRealGit: Direct Passthrough (Args, Env, Signals)"]
+    ShortCircuit -->|"No"| ParseTop["Zero-IO Top-Level Flag Scan (Preserve -C, -c, --git-dir)"]
 
-    M --> C["git by commit"]
-    C --> H1["Forward Existing Hooks<br/>(pre-commit / Husky $0 safe)"]
-    H1 --> H2["prepare-commit-msg<br/>(Orig Hook + interpret-trailers)"]
-    H2 --> G["Native git commit<br/>Author: Name by model<br/>Committer: Name (100% Human)<br/>GPG / SSH Sign"]
-    G -->|"exit == 0"| CLR["Clear by-session.json"]
-    G -->|"exit != 0"| KEEP["Preserve by-session.json"]
+    ParseTop -->|"Subcommand == by"| InProcessCLI["Route Directly to git by CLI In-Process"]
+    ParseTop -->|"Builtin Non-Commit (status/diff/log/...)"| FastExec
+    ParseTop -->|"Unknown Word (e.g. ci)"| AliasCheck{"Non-! git alias Expanding to commit ?"}
+    AliasCheck -->|"No"| FastExec
+    AliasCheck -->|"Yes"| CommitGate["Passive Commit Gate (Fail-Open)"]
+    ParseTop -->|"Subcommand == commit"| CommitGate
+
+    CommitGate --> GateCheck{"--no-by or Read-Only Preview (-h/--dry-run/--short/--porcelain) ?"}
+    GateCheck -->|"Yes (Strip --no-by if Present)"| FastExec
+    GateCheck -->|"No"| RepoCheck["Discover Target Repo via -C / --git-dir / cwd"]
+
+    RepoCheck -->|"Not a Repo / by.enabled=false / MERGE_HEAD / -C or -c"| FastExec
+    RepoCheck -->|"Normal Commit or --amend"| Probe["Passive Probe Waterfall: Session TTL + Env + Nearest Ancestor + SESSION_ID + Sanitized Config"]
+
+    Probe -->|"No AI Context (Plain Human Terminal)"| FastExec
+    Probe -->|"Probe or Temp Dir Error"| WarnFallback["Emit Sanitized 1-Line stderr Warning"]
+    WarnFallback --> FastExec
+    Probe -->|"AI Harness or Model Resolved"| RepoCommit["Repo.Commit: Preserve Prefix Flags & LC_ALL/TTY, Chain Existing Hooks, Inject Author & Trailers, GPG/SSH Sign"]
+
+    RepoCommit -->|"exit == 0 (Non-Expired Session)"| ClearSession["Clear Worktree by-session.json"]
+    RepoCommit -->|"exit != 0"| KeepSession["Preserve by-session.json for Retry"]
 ```
-
-</details>
 
 ---
 
-## CLI Reference
+## CLI Reference & Configuration
 
 | Command | Summary |
 | :--- | :--- |
-| `git by setup [flags]` | Configure, preview, or remove provenance rules across 30 AI agents |
-| `git by set <role> <model> [flags]` | Stage role, harness, and tools in the current worktree session |
-| `git by status [--no-color]` | Preview merged roles, `Author`, `Committer`, and `Trailers` |
-| `git by clear` | Clear staged provenance metadata for the current worktree |
-| `git by commit [flags] [git-flags]` | Commit with dynamic `Author` & trailers, forwarding all `git commit` flags |
-| `git by hook <install\|uninstall>` | Manage chain-safe `prepare-commit-msg` and `post-commit` hooks |
-| `git by stats [flags]` | Stream-analyze Human vs. AI commits/LOC into terminal, JSON, or SVG |
-| `git by prompt` (`init-skill`) | Print the managed `<!-- git-by:start -->` Markdown rule block to stdout |
-| `git by version` / `git by help` | Show version or detailed per-command usage (`git by help <command>`) |
+| `git by setup [flags]` | Deploy `~/.git-by/shims/git` and prepend `$PATH` across shells (or `--uninstall`) |
+| `git by status [--no-color]` | Show live sanitized probe, staged worktree session (with TTL), and Author/Trailer preview |
+| `git by doctor [flags]` | Diagnose `$PATH` shim precedence, version sync, real `git`, probe detection, and config |
+| `git by set <role> <model> [flags]` | Stage role, harness, and tools in the current worktree's `by-session.json` |
+| `git by unset <target>` | Remove a single staged role, harness, or verification tool from `by-session.json` |
+| `git by clear` | Remove staged provenance metadata (`by-session.json`) for the current worktree |
+| `git by commit [flags] [git-flags]` | Explicit commit with strict validation, forwarding all native `git commit` flags |
+| `git by log [filters] [git-flags]` | Filter commit history by AI roles, harness, tools, `--ai`, or `--human` |
+| `git by blame [flags] [<rev>] <file>` | Annotate file lines with Human vs AI provenance |
+| `git by check [flags] [range]` | Audit commits for trailer validity, forbidden AI `Co-authored-by`, and team policies |
+| `git by stats [flags] [<rev-range>]` | Stream-analyze Human vs AI commits/LOC into terminal, JSON, Markdown, or SVG |
+| `git by completion <shell>` | Generate shell completion scripts (`bash`, `zsh`, `fish`, `powershell`) |
+| `git by version` / `git by help [cmd]` | Print version or detailed help for any command |
+
+### Escape Hatches & Git Config
+
+| Control | Scope | Effect |
+| :--- | :--- | :--- |
+| `git commit --no-by ...` | Single commit | Safely stripped by the shim; passes straight to real `git` without clearing `by-session.json` (literal `-m "--no-by"` is preserved). |
+| `GIT_BY_DISABLE=1` | Process / shell | Short-circuits the shim before any argument parsing and executes real `git` directly. |
+| `git config by.enabled false` | Repo / global / `-c` | Disables passive shim interception (also supports one-off `git -c by.enabled=false commit`). |
+| `git config by.author off` | Repo / global | Keeps human `GIT_AUTHOR_NAME` untouched while still writing canonical AI trailers. |
+| `git config by.sessionTTL 12h` | Repo / global | Sets expiration for `by-session.json` in passive shim mode (default `12h`; accepts Go durations or `<N>d`; `0`/`off`/`false`/`never` disables expiry). |
+| `GIT_BY_HOME` | Process / shell | Overrides shim base directory (default `~/.git-by`). |
 
 <details>
 <summary><strong>Full Flag & Environment Variable Reference</strong></summary>
@@ -306,39 +369,78 @@ flowchart LR
 <br />
 
 **`git by setup`**
-- `--global` (default) / `--project` — User-level harnesses vs. repository rule files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, etc.)
-- `--agent <names>` — Comma-separated or repeatable harness IDs
-- `-y, --yes` — Skip interactive TTY picker and configure detected targets
-- `--uninstall` (alias `--remove`) — Delete standalone rule files and strip managed blocks losslessly
-- `--dry-run` — Preview planned changes without disk writes
+- `--no-path` — Install or update `~/.git-by/shims/git` only, without editing shell profiles or Windows registry
+- `--system` — Windows only (run from an elevated Administrator terminal): prepend/remove `%USERPROFILE%\.git-by\shims` in system `Machine PATH` and broadcast `WM_SETTINGCHANGE`
+- `--uninstall` (alias `--remove`) — Remove the shim binary and strip managed `# >>> git-by initialize >>>` blocks cleanly
+- `--dry-run` — Preview planned changes without writing to disk or registry
 - `--no-color` — Disable ANSI color output
 
+**`git by doctor`**
+- `--json` — Output structured JSON diagnostic report
+- `--strict` — Exit with code `1` if any warning or health issue is detected
+- `--no-color` — Disable ANSI colors
+
+**`git by status`**
+- `--no-color` — Disable ANSI colors
+
 **`git by set <role> <model>`**
-- `--harness <name>` — Record agent runtime (e.g., `pi@1.0.0`, `agy@2.0`)
+- `--harness <name>` — Record agent harness (e.g., `claude-code@1.0.24`, `pi@1.0.0`)
 - `--tool <tool>` — Record verification/external tools (repeatable or comma-separated)
 - `--replace` — Replace existing implementers/tools instead of appending
+
+**`git by unset <role|harness|tools>`**
+- `--tool <name>` (or `git by unset tool <name>`) — Remove specific verification tool(s) (repeatable or comma-separated)
 
 **`git by commit`**
 - `--orch`, `--orchestrator <model>` / `--plan`, `--planner <model>` / `--impl`, `--implementer <model>` (repeatable) / `--rev`, `--reviewer <model>` / `--committer <model>`
 - `--harness <name>` / `--tool <tool>` (repeatable)
+- `--trailers-only` — Keep human Git Author untouched while writing canonical trailers
 - `--clear-trailers` — Strip managed AI trailers and author attribution suffix (ideal with `--amend`)
-- All native `git commit` arguments (`-m`, `-am`, `-S`, `--amend`, `--no-verify`, `-- <paths>`, etc.) are forwarded verbatim.
+- All native `git commit` flags (`-m`, `-am`, `-S`, `--amend`, `--no-verify`, `--author`, `-- <paths>`, etc.) are forwarded verbatim.
 
-**`git by hook <install|uninstall>`**
-- `--global` — Target global `core.hooksPath` (`~/.config/git/hooks` by default)
+**`git by log`**
+- `--impl`, `--plan`, `--orch`, `--rev`, `--committer`, `--harness`, `--tool` (repeatable or comma-separated)
+- `--ai` / `--human` — Show only AI-attributed or human-authored commits
+- `--no-color` — Disable ANSI colors; native `git log` flags (`-n`, `--oneline`, `--format=...`, `--stat`, `-p`, `--since`, `--until`, `--author`, `--no-merges`, `--reverse`, `<rev-range>`, `-- <paths>`) are forwarded.
+
+**`git by blame`**
+- `-L <start>,<end>` (repeatable), `-w`, `-M[<n>]`, `-C[<n>]`, `--first-parent`, `--root`, `--json`, `--no-color`
+
+**`git by check`**
+- `--strict`, `--require-provenance`, `--require-trailers` (`--require-trailers-on-ai`), `--require-harness`, `--require-reviewer`, `--allow-provider <name>`, `--allow-model <id>`, `--allow-harness <name>`, `--require-tool <tool>`, `--no-merges`, `--json`, `--no-color`
+- Git config policy keys: `by.check.require-provenance`, `by.check.require-trailers-on-ai`, `by.check.require-harness`, `by.check.require-reviewer`, `by.check.allowed-providers`, `by.check.allowed-models`, `by.check.allowed-harnesses`, `by.check.required-tools`
 
 **`git by stats`**
-- `--since <date>` — Analyze commits since date/ref
-- `--top <n>` — Leaderboard depth per role (default: `5`)
-- `--json` — Machine-readable JSON output
-- `--badge <output.svg>` — Write standalone SVG card (`--theme auto|dark|light`, default `auto`)
-- `--no-color` — Disable ANSI colors
+- `--since <date>`, `--until <date>`, `--path <dir>` (repeatable), `--author <pattern>`, `--trend <week|month>`, `--repo <dir>` (repeatable), `--repos <d1,d2,...>`, `--normalize`, `--format <terminal|json|md>`, `--json`, `--badge <output.svg>`, `--badge-style <card|shields>`, `--shields <output.svg>`, `--theme <auto|dark|light>`, `--top <n>` (default `5`), `--no-color`
 
-**Environment Variables (`GIT_BY_*` & `NO_COLOR`)**
+**`git by completion <bash|zsh|fish|powershell>`**
+- Generates completion scripts for `git-by` and `git by`.
+
+**Environment Variables**
 - `GIT_BY_ORCHESTRATOR`, `GIT_BY_PLANNER`, `GIT_BY_IMPLEMENTER`, `GIT_BY_REVIEWER`, `GIT_BY_COMMITTER`, `GIT_BY_HARNESS`, `GIT_BY_TOOLS`
+- `GIT_BY_DISABLE=1` — Globally disable the passive Git shim for the process tree
+- `GIT_BY_HOME` — Override `~/.git-by` base directory
 - `NO_COLOR` — Disables ANSI colors across CLI commands when non-empty
 
 </details>
+
+---
+
+## Coverage & Security Boundaries
+
+To keep expectations transparent and honest, the following boundaries are inherent to OS process models and Git's internal architecture:
+
+1. **Git Invocations That Bypass the `$PATH` Shim**
+   - **Git internal `--exec-path` subprocesses:** When Git runs, it prepends its own `--exec-path` (e.g., `/usr/libexec/git-core`) to child `$PATH`. As a result, commits created internally by `git rebase --continue`, `git cherry-pick`, `git revert`, Git hooks calling `git`, shell aliases prefixed with `!`, and external helpers such as `git-flow` do not re-enter the `$PATH` shim.
+   - **Non-`commit` commands:** Automated commits produced by `git merge`, `git am`, or `git pull` do not invoke the `commit` subcommand gate.
+   - **Clients bypassing `$PATH`:** Tools embedding `libgit2` / `go-git` (e.g., GitHub Desktop), editors configured with a hardcoded `git.path` pointing directly to `/usr/bin/git`, and Windows child processes spawned with `pwsh -NoProfile` or direct `CreateProcess("git")` without `git by setup --system`.
+2. **Separate Setup Across Execution Environments**
+   - WSL2 distributions, Remote-SSH hosts, Dev Containers, and Docker containers each maintain isolated `$PATH` and PID namespaces. Run `git by setup` inside each environment you commit from, and restart running IDE / agent processes after initial setup.
+3. **Subagent Granularity & AI-Native IDE Full-Tree Coverage**
+   - Subagents spawned by Claude Code share their parent session's `CLAUDE_CODE_SESSION_ID`, so the passive probe resolves the main session's model.
+   - Under AI-native IDEs (Cursor, Antigravity, Windsurf, Trae, Kiro), once the IDE inherits the shim `$PATH`, commits made via the IDE's graphical **Commit** button are also attributed to that IDE harness. In repositories where you do not want automatic IDE attribution, set `git config by.enabled false`.
+4. **Threat Model: Self-Reported Provenance**
+   - Git `Author` headers and `Assisted-by` / `X-Agent-*` trailers are **self-reported collaborative provenance metadata**. Anyone with local commit rights can edit commit messages or bypass attribution with `--no-by`. `git-by` metadata is **not** a tamper-proof cryptographic attestation; cryptographic identity integrity continues to rest on the human developer's GPG / SSH commit signatures (`-S`).
 
 ---
 

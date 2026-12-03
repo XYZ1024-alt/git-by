@@ -200,6 +200,29 @@ func ParseCommitAttribution(authorName, body string) CommitAttribution {
 		}
 	}
 
+	if len(attr.AssistedBy) > 0 {
+		declaredModels := collectXAgentRoleModels(attr.Metadata)
+		metaHarnessNorm := NormalizeHarness(attr.Metadata.Harness)
+		for i := range attr.AssistedBy {
+			entry := &attr.AssistedBy[i]
+			if entry.Harness != "" || entry.Model == "" || strings.ContainsAny(entry.Model, " \t") {
+				continue
+			}
+			isHarnessOnly := false
+			if attr.Metadata.Harness != "" && metaHarnessNorm != "" &&
+				NormalizeHarness(entry.Model) == metaHarnessNorm &&
+				!matchesAnyDeclaredModel(entry.Model, declaredModels) {
+				isHarnessOnly = true
+			} else if attr.Metadata.Harness == "" && len(declaredModels) == 0 && isKnownHarness(entry.Model) {
+				isHarnessOnly = true
+			}
+			if isHarnessOnly {
+				entry.Harness = entry.Model
+				entry.Model = ""
+			}
+		}
+	}
+
 	if !hasExplicitImpl && len(attr.AssistedBy) > 0 {
 		for _, entry := range attr.AssistedBy {
 			if entry.Model == "" {
@@ -219,13 +242,35 @@ func ParseCommitAttribution(authorName, body string) CommitAttribution {
 		attr.IsAI = true
 	}
 
+	commitHarness := commitHarnessNorm(attr)
 	if full, _ := attr.Metadata.PrimaryModel(); full != "" {
 		attr.PrimaryModel = full
-	} else {
+	} else if attr.AuthorModel != "" && (commitHarness == "" || NormalizeHarness(attr.AuthorModel) != commitHarness) {
 		attr.PrimaryModel = attr.AuthorModel
 	}
 
 	return attr
+}
+
+func matchesAnyDeclaredModel(candidate string, declaredModels []string) bool {
+	for _, dm := range declaredModels {
+		if modelsEquivalent(candidate, dm) {
+			return true
+		}
+	}
+	return false
+}
+
+func commitHarnessNorm(attr CommitAttribution) string {
+	if h := NormalizeHarness(attr.Metadata.Harness); h != "" {
+		return h
+	}
+	for _, entry := range attr.AssistedBy {
+		if h := NormalizeHarness(entry.Harness); h != "" {
+			return h
+		}
+	}
+	return ""
 }
 
 func parseTrailerLine(line string) (key string, value string, ok bool) {

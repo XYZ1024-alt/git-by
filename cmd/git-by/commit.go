@@ -8,6 +8,7 @@ import (
 	"github.com/XYZ1024-alt/git-by/internal/git"
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 	"github.com/XYZ1024-alt/git-by/internal/session"
+	"github.com/XYZ1024-alt/git-by/internal/shim"
 )
 
 func (a *App) cmdCommit(args []string) int {
@@ -22,12 +23,11 @@ func (a *App) cmdCommit(args []string) int {
 		return 1
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by commit: %v\n", err)
 		return 1
 	}
-	repo.LookupEnv = a.lookupEnv
 
 	byAuthorVal, byAuthorSet, err := repo.ConfigBool("by.author")
 	if err != nil {
@@ -76,14 +76,29 @@ func (a *App) cmdCommit(args []string) int {
 			authorName = provenance.StripAuthorAttribution(userIdent.Name)
 		}
 	} else {
+		// Explicit `git by commit` strictly reports corrupt session files and
+		// allows using even an expired by-session.json when explicitly invoked.
 		fileMeta, _, err := session.Load(sessionPath)
 		if err != nil {
 			fmt.Fprintf(a.stderr, "git-by commit: failed to load session: %v\n", err)
 			return 1
 		}
 
-		envMeta := session.FromEnv(a.lookupEnv)
+		envMeta, envErr := validateEnvMetadataStrict(session.FromEnv(a.envLookup()))
+		if envErr != nil {
+			fmt.Fprintf(a.stderr, "git-by commit: %v\n", envErr)
+			return 1
+		}
+
 		meta := session.Merge(session.Merge(fileMeta, envMeta), cliMeta)
+		if strings.TrimSpace(meta.Harness) == "" || !hasRoleModel(meta) {
+			repoRoot := strings.TrimSpace(repo.TopLevel)
+			if repoRoot == "" {
+				repoRoot = repo.WorkDir
+			}
+			probeRes := a.runProbe(repoRoot)
+			meta = mergeWithProbe(meta, probeRes)
+		}
 
 		if keepHumanAuthor {
 			authorName = provenance.StripAuthorAttribution(ident.Name)
@@ -93,11 +108,7 @@ func (a *App) cmdCommit(args []string) int {
 		} else {
 			authorName = meta.FormatAuthorName(ident.Name)
 		}
-		rawTrailers := meta.Trailers()
-		trailers = make([]string, 0, len(rawTrailers))
-		for _, t := range rawTrailers {
-			trailers = append(trailers, t.String())
-		}
+		trailers = formatTrailerStrings(meta.Trailers())
 	}
 
 	authorEmail := ident.Email
@@ -109,6 +120,10 @@ func (a *App) cmdCommit(args []string) int {
 		authorName != "" && authorName != ident.Name && authorEmail != "" {
 		gitArgs = append([]string{"--author=" + authorName + " <" + authorEmail + ">"}, gitArgs...)
 	}
+
+	// Detect read-only preview flags (--dry-run, --help, --short, --porcelain, --long)
+	// so `git by commit --dry-run` never clears by-session.json.
+	insp := shim.InspectCommitSubArgs(gitArgs)
 
 	exitCode, err := repo.Commit(git.CommitRequest{
 		AuthorName:           authorName,
@@ -128,11 +143,29 @@ func (a *App) cmdCommit(args []string) int {
 		// Preserve by-session.json untouched so user can fix hooks/staging and retry.
 		return exitCode
 	}
+	if insp.IsReadOnlyPreview {
+		return 0
+	}
 
 	if err := session.Clear(sessionPath); err != nil {
 		fmt.Fprintf(a.stderr, "git-by commit: warning: failed to clear session: %v\n", err)
 	}
 	return 0
+}
+
+// validateEnvMetadataStrict validates GIT_BY_* environment fields via provenance
+// sanitizers without ever echoing raw environment values in error messages.
+func validateEnvMetadataStrict(raw provenance.Metadata) (provenance.Metadata, error) {
+	var firstInvalid string
+	clean := sanitizeMetadata(raw, envFieldLabels, func(label string) {
+		if firstInvalid == "" {
+			firstInvalid = label
+		}
+	})
+	if firstInvalid != "" {
+		return provenance.Metadata{}, fmt.Errorf("invalid value in environment variable %s", firstInvalid)
+	}
+	return clean, nil
 }
 
 // parseCommitArgs strips git-by specific flags appearing before "--" while
@@ -238,26 +271,72 @@ func matchGitByCommitFlag(tok string) (flagName string, val string, hasInline bo
 	}
 }
 
+func sanitizeCLIModelList(flagName, rawVal string) (string, error) {
+	parts := strings.Split(rawVal, ",")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		norm, ok := provenance.SanitizeModel(trimmed)
+		if !ok {
+			return "", fmt.Errorf("flag %s has invalid model token", flagName)
+		}
+		if !containsString(cleaned, norm) {
+			cleaned = append(cleaned, norm)
+		}
+	}
+	if len(cleaned) == 0 {
+		return "", fmt.Errorf("flag %s requires a non-empty value", flagName)
+	}
+	return strings.Join(cleaned, ","), nil
+}
+
 func applyCLICommitFlag(meta *provenance.Metadata, flagName, rawVal string) error {
 	switch flagName {
 	case "--orch", "--orchestrator":
-		return session.ApplyRole(meta, provenance.RoleOrchestrator, rawVal, "", nil, true)
+		models, err := sanitizeCLIModelList(flagName, rawVal)
+		if err != nil {
+			return err
+		}
+		return session.ApplyRole(meta, provenance.RoleOrchestrator, models, "", nil, true)
 	case "--plan", "--planner":
-		return session.ApplyRole(meta, provenance.RolePlanner, rawVal, "", nil, true)
+		models, err := sanitizeCLIModelList(flagName, rawVal)
+		if err != nil {
+			return err
+		}
+		return session.ApplyRole(meta, provenance.RolePlanner, models, "", nil, true)
 	case "--impl", "--implementer":
+		models, err := sanitizeCLIModelList(flagName, rawVal)
+		if err != nil {
+			return err
+		}
 		// replace=false while accumulating multiple --impl flags on the same CLI invocation;
 		// session.Merge(base, cliMeta) will replace base.Implementers with cliMeta.Implementers.
-		return session.ApplyRole(meta, provenance.RoleImplementer, rawVal, "", nil, false)
+		return session.ApplyRole(meta, provenance.RoleImplementer, models, "", nil, false)
 	case "--rev", "--reviewer":
-		return session.ApplyRole(meta, provenance.RoleReviewer, rawVal, "", nil, true)
+		models, err := sanitizeCLIModelList(flagName, rawVal)
+		if err != nil {
+			return err
+		}
+		return session.ApplyRole(meta, provenance.RoleReviewer, models, "", nil, true)
 	case "--committer":
-		return session.ApplyRole(meta, provenance.RoleCommitter, rawVal, "", nil, true)
+		models, err := sanitizeCLIModelList(flagName, rawVal)
+		if err != nil {
+			return err
+		}
+		return session.ApplyRole(meta, provenance.RoleCommitter, models, "", nil, true)
 	case "--harness":
 		h := strings.TrimSpace(rawVal)
 		if h == "" {
 			return fmt.Errorf("flag %s requires a non-empty value", flagName)
 		}
-		meta.Harness = h
+		clean, ok := provenance.SanitizeHarness(h)
+		if !ok {
+			return fmt.Errorf("flag %s has invalid harness token", flagName)
+		}
+		meta.Harness = clean
 		return nil
 	case "--tool":
 		parts := strings.Split(rawVal, ",")
@@ -267,9 +346,13 @@ func applyCLICommitFlag(meta *provenance.Metadata, flagName, rawVal string) erro
 			if t == "" {
 				continue
 			}
+			clean, ok := provenance.SanitizeToken(t)
+			if !ok {
+				return fmt.Errorf("flag %s has invalid tool token", flagName)
+			}
 			added++
-			if !containsString(meta.Tools, t) {
-				meta.Tools = append(meta.Tools, t)
+			if !containsString(meta.Tools, clean) {
+				meta.Tools = append(meta.Tools, clean)
 			}
 		}
 		if added == 0 {

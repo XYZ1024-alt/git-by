@@ -1,64 +1,48 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
-	"github.com/XYZ1024-alt/git-by/internal/git"
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 	"github.com/XYZ1024-alt/git-by/internal/session"
 	"github.com/XYZ1024-alt/git-by/internal/setup"
 )
 
-type doctorJSONHookSlot struct {
-	Name         string `json:"name"`
-	Path         string `json:"path"`
-	Exists       bool   `json:"exists"`
-	Runnable     bool   `json:"runnable"`
-	Managed      bool   `json:"managed"`
-	OrigPath     string `json:"orig_path,omitempty"`
-	OrigExists   bool   `json:"orig_exists"`
-	OrigRunnable bool   `json:"orig_runnable"`
-	Chained      bool   `json:"chained"`
-	Warning      string `json:"warning,omitempty"`
+type doctorJSONShim struct {
+	setup.Diagnosis
+	RealGitVersion string `json:"real_git_version,omitempty"`
 }
 
-type doctorJSONHooks struct {
-	ConfiguredPath       string               `json:"configured_path,omitempty"`
-	HooksDir             string               `json:"hooks_dir,omitempty"`
-	HooksDirExists       bool                 `json:"hooks_dir_exists"`
-	Manager              string               `json:"manager"`
-	HuskyDetected        bool                 `json:"husky_detected"`
-	LefthookDetected     bool                 `json:"lefthook_detected"`
-	AllManaged           bool                 `json:"all_managed"`
-	AnyManaged           bool                 `json:"any_managed"`
-	HasUnchainedConflict bool                 `json:"has_unchained_conflict"`
-	Hooks                []doctorJSONHookSlot `json:"hooks"`
-}
-
-type doctorJSONRule struct {
-	AgentID         string `json:"agent_id"`
-	DisplayName     string `json:"display_name"`
-	Path            string `json:"path"`
-	DisplayPath     string `json:"display_path"`
-	FileExists      bool   `json:"file_exists"`
-	HasManagedBlock bool   `json:"has_managed_block"`
-	Status          string `json:"status"`
-	InstalledVer    int    `json:"installed_version"`
-	ExpectedVer     int    `json:"expected_version"`
-	Reason          string `json:"reason,omitempty"`
+type doctorJSONProbe struct {
+	Detected      bool   `json:"detected"`
+	Harness       string `json:"harness,omitempty"`
+	HarnessSource string `json:"harness_source,omitempty"`
+	Model         string `json:"model,omitempty"`
+	ModelSource   string `json:"model_source,omitempty"`
+	DisabledByEnv bool   `json:"disabled_by_env,omitempty"`
 }
 
 type doctorJSONSession struct {
-	Path      string              `json:"path,omitempty"`
-	Exists    bool                `json:"exists"`
-	LoadError string              `json:"load_error,omitempty"`
-	EnvActive bool                `json:"env_active"`
-	ByAuthor  string              `json:"by_author,omitempty"`
-	Metadata  provenance.Metadata `json:"metadata"`
+	Path         string              `json:"path,omitempty"`
+	Exists       bool                `json:"exists"`
+	Expired      bool                `json:"expired"`
+	UpdatedAt    string              `json:"updated_at,omitempty"`
+	TTL          string              `json:"ttl,omitempty"`
+	RemainingTTL string              `json:"remaining_ttl,omitempty"`
+	LoadError    string              `json:"load_error,omitempty"`
+	EnvActive    bool                `json:"env_active"`
+	ByEnabled    string              `json:"by_enabled,omitempty"`
+	ByAuthor     string              `json:"by_author,omitempty"`
+	BySessionTTL string              `json:"by_session_ttl,omitempty"`
+	Metadata     provenance.Metadata `json:"metadata"`
 }
 
 type doctorJSONReport struct {
@@ -67,10 +51,8 @@ type doctorJSONReport struct {
 	RepoTopLevel string            `json:"repo_top_level,omitempty"`
 	BinInPath    bool              `json:"bin_in_path"`
 	BinPath      string            `json:"bin_path,omitempty"`
-	GlobalHooks  *doctorJSONHooks  `json:"global_hooks,omitempty"`
-	LocalHooks   *doctorJSONHooks  `json:"local_hooks,omitempty"`
-	GlobalRules  []doctorJSONRule  `json:"global_rules,omitempty"`
-	ProjectRules []doctorJSONRule  `json:"project_rules,omitempty"`
+	Shim         doctorJSONShim    `json:"shim"`
+	Probe        doctorJSONProbe   `json:"probe"`
 	Session      doctorJSONSession `json:"session"`
 	Issues       []string          `json:"issues,omitempty"`
 	Healthy      bool              `json:"healthy"`
@@ -101,125 +83,139 @@ func (a *App) cmdDoctor(args []string) int {
 	}
 
 	var issues []string
+	lookup := a.envLookup()
 
-	repo, discoverErr := git.Discover(a.workDir)
-	inRepo := discoverErr == nil
-	if inRepo {
-		repo.LookupEnv = a.lookupEnv
-	}
-
-	probeRepo := &git.Repo{LookupEnv: a.lookupEnv}
-	globalHealth, globalHookErr := probeRepo.InspectHooks(true)
-	if globalHookErr != nil {
-		issues = append(issues, fmt.Sprintf("global hook inspection failed: %v", globalHookErr))
-	} else {
-		if !globalHealth.BinInPath {
-			issues = append(issues, "git-by binary not found in $PATH")
-		}
-		if globalHealth.HasUnchainedConflict {
-			issues = append(issues, "global hooks directory has unchained hook conflicts")
-		}
-		for _, slot := range globalHealth.Hooks {
-			if slot.Warning != "" {
-				issues = append(issues, fmt.Sprintf("global hook %s: %s", slot.Name, slot.Warning))
-			}
-		}
-	}
-
-	var (
-		localHealth  git.HookHealth
-		localHookErr error
-	)
-	if inRepo {
-		localHealth, localHookErr = repo.InspectHooks(false)
-		if localHookErr != nil {
-			issues = append(issues, fmt.Sprintf("local hook inspection failed: %v", localHookErr))
-		} else {
-			if localHealth.HasUnchainedConflict {
-				issues = append(issues, "local hooks directory has unchained hook conflicts")
-			}
-			if localHealth.AnyManaged && !localHealth.AllManaged {
-				issues = append(issues, "partial git-by hook installation in local repository")
-			}
-			for _, slot := range localHealth.Hooks {
-				if slot.Warning != "" {
-					issues = append(issues, fmt.Sprintf("local hook %s: %s", slot.Name, slot.Warning))
-				}
-			}
-		}
-	}
-
-	var (
-		globalDiags  []setup.TargetDiagnostic
-		globalDiagEr error
-	)
 	homeDir, homeErr := a.resolveHomeDir()
 	if homeErr != nil {
-		globalDiagEr = homeErr
 		issues = append(issues, fmt.Sprintf("failed to resolve home directory: %v", homeErr))
+	}
+
+	diag := setup.Diagnose(setup.DiagnoseOptions{
+		HomeDir:    homeDir,
+		AppVersion: version,
+		LookupEnv:  lookup,
+		SelfExe:    a.currentExePath(),
+		GOOS:       runtime.GOOS,
+	})
+
+	var realGitVersion string
+	if diag.RealGitPath != "" {
+		realGitVersion = queryGitVersion(diag.RealGitPath, lookup)
+	}
+
+	if !diag.GitByInPath {
+		issues = append(issues, "git-by binary not found in $PATH")
+	}
+	if diag.RealGitPath == "" {
+		msg := "downstream real git binary not found in $PATH"
+		if diag.RealGitError != "" {
+			msg += ": " + diag.RealGitError
+		}
+		issues = append(issues, msg)
+	}
+	if !diag.ShimExists {
+		issues = append(issues, fmt.Sprintf("git shim not installed at %s (run 'git by setup')", diag.ShimBinaryPath))
 	} else {
-		globalOpts := setup.Options{
-			Scope:   setup.ScopeGlobal,
-			HomeDir: homeDir,
+		if !diag.ShimRunnable {
+			issues = append(issues, fmt.Sprintf("git shim is not runnable or has a broken target: %s", diag.ShimBinaryPath))
 		}
-		a.populateSetupEnvDirs(&globalOpts)
-		globalDiags, globalDiagEr = setup.DiagnoseTargets(globalOpts)
-		if globalDiagEr != nil {
-			issues = append(issues, fmt.Sprintf("global agent rule check failed: %v", globalDiagEr))
+		if !diag.VersionMatch {
+			installedVer := diag.InstalledVersion
+			if installedVer == "" {
+				installedVer = "unknown"
+			}
+			issues = append(issues, fmt.Sprintf("git shim version mismatch (installed=%s, current=%s; run 'git by setup')", installedVer, diag.AppVersion))
+		}
+		if !diag.ActiveInCurrentShell {
+			if diag.GOOS == "windows" && diag.ShadowedBySystemGit {
+				issues = append(issues, fmt.Sprintf("git shim is shadowed by %s in $PATH (load your PowerShell/Git Bash profile or run 'git by setup --system')", diag.FirstGitInPath))
+			} else if diag.ShadowedBySystemGit {
+				issues = append(issues, fmt.Sprintf("git shim is shadowed by %s in $PATH (run 'hash -r', restart your terminal/IDE, or run 'git by setup')", diag.FirstGitInPath))
+			} else {
+				issues = append(issues, "git shim directory is not active in current $PATH (run 'git by setup' and restart your terminal/IDE)")
+			}
 		}
 	}
 
-	var (
-		projectDiags  []setup.TargetDiagnostic
-		projectDiagEr error
-	)
+	repo, discoverErr := a.discoverRepo()
+	inRepo := discoverErr == nil
+
+	repoRoot := ""
 	if inRepo {
-		projectRoot := strings.TrimSpace(repo.TopLevel)
-		if projectRoot == "" {
-			projectRoot = repo.WorkDir
-		}
-		projectDiags, projectDiagEr = setup.DiagnoseTargets(setup.Options{
-			Scope:       setup.ScopeProject,
-			ProjectRoot: projectRoot,
-		})
-		if projectDiagEr != nil {
-			issues = append(issues, fmt.Sprintf("project agent rule check failed: %v", projectDiagEr))
+		repoRoot = strings.TrimSpace(repo.TopLevel)
+		if repoRoot == "" {
+			repoRoot = repo.WorkDir
 		}
 	}
+	probeRes := a.runProbe(repoRoot)
+	disabledByEnv := envFlagEnabled(lookup, "GIT_BY_DISABLE")
 
-	for _, d := range globalDiags {
-		if d.Status == setup.StatusOutdated || d.Status == setup.StatusDrifted {
-			issues = append(issues, fmt.Sprintf("global rule %s (%s): %s (%s)", d.DisplayName, d.DisplayPath, d.Status, d.Reason))
-		}
-	}
-	for _, d := range projectDiags {
-		if d.Status == setup.StatusOutdated || d.Status == setup.StatusDrifted {
-			issues = append(issues, fmt.Sprintf("project rule %s (%s): %s (%s)", d.DisplayName, d.DisplayPath, d.Status, d.Reason))
-		}
-	}
+	envMeta := sanitizeMetadata(session.FromEnv(lookup), envFieldLabels, func(envName string) {
+		issues = append(issues, fmt.Sprintf("invalid value in environment variable %s", envName))
+	})
 
-	envMeta := session.FromEnv(a.lookupEnv)
 	var (
 		sessionPath   string
-		sessionExists bool
+		sessionState  session.LoadState
 		sessionMeta   provenance.Metadata
 		sessionErr    error
+		ttl           = session.DefaultTTL
+		ttlDesc       = "default (12h)"
+		ttlErr        error
+		byEnabledDesc = "not applicable (outside git repo)"
+		byEnabledErr  error
 		byAuthorDesc  = "not applicable (outside git repo)"
 		byAuthorErr   error
 	)
+	now := a.nowTime()
 
 	if inRepo {
+		var rawTTL string
+		ttl, rawTTL, ttlErr = resolveSessionTTL(repo, nil)
+		if ttlErr != nil {
+			ttlDesc = fmt.Sprintf("invalid (%v)", ttlErr)
+			issues = append(issues, fmt.Sprintf("invalid git config by.sessionTTL: %v", ttlErr))
+			ttl = session.DefaultTTL
+		} else if strings.TrimSpace(rawTTL) == "" {
+			ttlDesc = "default (12h)"
+		} else if ttl == 0 {
+			ttlDesc = fmt.Sprintf("disabled (%s)", strings.TrimSpace(rawTTL))
+		} else {
+			ttlDesc = strings.TrimSpace(rawTTL)
+		}
+
 		sessionPath, sessionErr = repo.SessionPath()
 		if sessionErr == nil {
-			var fileMeta provenance.Metadata
-			fileMeta, sessionExists, sessionErr = session.Load(sessionPath)
+			var rawFileMeta provenance.Metadata
+			rawFileMeta, sessionState, sessionErr = session.LoadWithTTL(sessionPath, ttl, now)
 			if sessionErr != nil {
 				issues = append(issues, fmt.Sprintf("by-session.json is corrupt: %v", sessionErr))
+			} else if sessionState.Expired {
+				issues = append(issues, "staged by-session.json is expired (run 'git by clear' or 'git by commit')")
+				sessionMeta = envMeta
 			} else {
-				sessionMeta = session.Merge(fileMeta, envMeta)
+				cleanFileMeta := sanitizeMetadata(rawFileMeta, sessionFieldLabels, func(field string) {
+					issues = append(issues, fmt.Sprintf("staged session contains invalid %s token", field))
+				})
+				sessionMeta = session.Merge(cleanFileMeta, envMeta)
 			}
 		} else {
 			issues = append(issues, fmt.Sprintf("session path lookup failed: %v", sessionErr))
+		}
+
+		byEnabledVal, byEnabledSet, cfgErr := repo.ConfigBool("by.enabled")
+		if cfgErr != nil {
+			byEnabledErr = cfgErr
+			byEnabledDesc = fmt.Sprintf("invalid (%v)", cfgErr)
+			issues = append(issues, fmt.Sprintf("invalid git config by.enabled: %v", cfgErr))
+		} else if byEnabledSet {
+			if byEnabledVal {
+				byEnabledDesc = "on"
+			} else {
+				byEnabledDesc = "off (passive shim disabled in this repo)"
+			}
+		} else {
+			byEnabledDesc = "default (on)"
 		}
 
 		byAuthorVal, byAuthorSet, cfgErr := repo.ConfigBool("by.author")
@@ -240,20 +236,49 @@ func (a *App) cmdDoctor(args []string) int {
 		sessionMeta = envMeta
 	}
 
+	remainingTTL := ""
+	updatedAtStr := ""
+	if sessionState.Exists && !sessionState.UpdatedAt.IsZero() {
+		updatedAtStr = sessionState.UpdatedAt.UTC().Format(time.RFC3339)
+		if ttl > 0 {
+			if rem := ttl - now.Sub(sessionState.UpdatedAt); rem > 0 {
+				remainingTTL = formatShortDuration(rem)
+			} else {
+				remainingTTL = "expired"
+			}
+		}
+	}
+
 	if jsonOut {
 		rep := doctorJSONReport{
-			InRepo:       inRepo,
-			WorkDir:      a.workDir,
-			BinInPath:    globalHealth.BinInPath,
-			BinPath:      globalHealth.BinPath,
-			GlobalRules:  toDoctorJSONRules(globalDiags),
-			ProjectRules: toDoctorJSONRules(projectDiags),
+			InRepo:    inRepo,
+			WorkDir:   a.workDir,
+			BinInPath: diag.GitByInPath,
+			BinPath:   diag.GitByPath,
+			Shim: doctorJSONShim{
+				Diagnosis:      diag,
+				RealGitVersion: realGitVersion,
+			},
+			Probe: doctorJSONProbe{
+				Detected:      probeRes.Detected,
+				Harness:       probeRes.Harness,
+				HarnessSource: probeRes.HarnessSource,
+				Model:         probeRes.Model,
+				ModelSource:   probeRes.ModelSource,
+				DisabledByEnv: disabledByEnv,
+			},
 			Session: doctorJSONSession{
-				Path:      sessionPath,
-				Exists:    sessionExists,
-				EnvActive: !envMeta.IsEmpty(),
-				ByAuthor:  byAuthorDesc,
-				Metadata:  sessionMeta,
+				Path:         sessionPath,
+				Exists:       sessionState.Exists,
+				Expired:      sessionState.Expired,
+				UpdatedAt:    updatedAtStr,
+				TTL:          ttl.String(),
+				RemainingTTL: remainingTTL,
+				EnvActive:    !envMeta.IsEmpty(),
+				ByEnabled:    byEnabledDesc,
+				ByAuthor:     byAuthorDesc,
+				BySessionTTL: ttlDesc,
+				Metadata:     sessionMeta,
 			},
 			Issues:  issues,
 			Healthy: len(issues) == 0,
@@ -263,14 +288,6 @@ func (a *App) cmdDoctor(args []string) int {
 		}
 		if sessionErr != nil {
 			rep.Session.LoadError = sessionErr.Error()
-		}
-		if globalHookErr == nil {
-			gh := toDoctorJSONHooks(globalHealth)
-			rep.GlobalHooks = &gh
-		}
-		if inRepo && localHookErr == nil {
-			lh := toDoctorJSONHooks(localHealth)
-			rep.LocalHooks = &lh
 		}
 
 		enc := json.NewEncoder(a.stdout)
@@ -290,45 +307,88 @@ func (a *App) cmdDoctor(args []string) int {
 	fmt.Fprintf(a.stdout, "%s %s\n", p.boldCyan("╭─"), p.boldCyan("git-by Doctor"))
 	fmt.Fprintf(a.stdout, "%s\n", border)
 
-	// 1. $PATH check
-	fmt.Fprintf(a.stdout, "  %s\n", p.bold("1. Binary & PATH"))
-	if globalHealth.BinInPath {
-		fmt.Fprintf(a.stdout, "    %s git-by in $PATH: %s\n", p.boldGreen("[OK]"), globalHealth.BinPath)
+	// 1. Binary & PATH Shim
+	fmt.Fprintf(a.stdout, "  %s\n", p.bold("1. Binary & PATH Shim"))
+	if diag.GitByInPath {
+		fmt.Fprintf(a.stdout, "    %s git-by in $PATH: %s\n", p.boldGreen("[OK]"), diag.GitByPath)
 	} else {
-		fmt.Fprintf(a.stdout, "    %s git-by not found in $PATH (hooks require git-by in $PATH unless --bin is used)\n", p.yellow("[WARN]"))
+		fmt.Fprintf(a.stdout, "    %s git-by not found in $PATH\n", p.yellow("[WARN]"))
 	}
-
-	// 2. Hooks check
-	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("2. Git Hooks & Chaining"))
-	if globalHookErr != nil {
-		fmt.Fprintf(a.stdout, "    %s Global hooks: %v\n", p.yellow("[FAIL]"), globalHookErr)
+	if !diag.ShimExists {
+		fmt.Fprintf(a.stdout, "    %s Shim binary: not installed at %s (run 'git by setup')\n", p.yellow("[WARN]"), diag.ShimBinaryPath)
+	} else if !diag.ShimRunnable {
+		fmt.Fprintf(a.stdout, "    %s Shim binary: broken or not executable (%s)\n", p.yellow("[FAIL]"), diag.ShimBinaryPath)
 	} else {
-		a.printHookHealthSection(p, "Global", globalHealth)
+		kind := "copy"
+		if diag.ShimIsSymlink {
+			kind = "symlink -> " + diag.ShimTarget
+		}
+		fmt.Fprintf(a.stdout, "    %s Shim binary: %s (%s)\n", p.boldGreen("[OK]"), diag.ShimBinaryPath, kind)
 	}
-	if !inRepo {
-		fmt.Fprintf(a.stdout, "    %s Local repository: not inside a Git repository (skipped)\n", p.dim("[INFO]"))
-	} else if localHookErr != nil {
-		fmt.Fprintf(a.stdout, "    %s Local hooks: %v\n", p.yellow("[FAIL]"), localHookErr)
-	} else {
-		a.printHookHealthSection(p, "Local", localHealth)
-	}
-
-	// 3. Agent rules check
-	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold(fmt.Sprintf("3. Agent Rule Blocks (Template v%d)", setup.TemplateVersion)))
-	if globalDiagEr != nil {
-		fmt.Fprintf(a.stdout, "    %s Global rules: %v\n", p.yellow("[WARN]"), globalDiagEr)
-	} else {
-		a.printRuleDiagnostics(p, "Global", globalDiags)
-	}
-	if inRepo {
-		if projectDiagEr != nil {
-			fmt.Fprintf(a.stdout, "    %s Project rules: %v\n", p.yellow("[WARN]"), projectDiagEr)
+	if diag.ShimExists {
+		if diag.VersionMatch {
+			fmt.Fprintf(a.stdout, "    %s Shim version: %s (matches git-by %s)\n", p.boldGreen("[OK]"), diag.InstalledVersion, diag.AppVersion)
 		} else {
-			a.printRuleDiagnostics(p, "Project", projectDiags)
+			installedVer := diag.InstalledVersion
+			if installedVer == "" {
+				installedVer = "unknown"
+			}
+			fmt.Fprintf(a.stdout, "    %s Shim version: %s (mismatch with git-by %s; run 'git by setup' to update)\n", p.yellow("[WARN]"), installedVer, diag.AppVersion)
+		}
+	}
+	if diag.ActiveInCurrentShell {
+		fmt.Fprintf(a.stdout, "    %s Active in $PATH: first 'git' resolves to shim (%s)\n", p.boldGreen("[OK]"), diag.FirstGitInPath)
+	} else if diag.ShadowedBySystemGit {
+		hint := "run 'hash -r', restart your terminal/IDE, or run 'git by setup'"
+		if diag.GOOS == "windows" {
+			hint = "ensure your PowerShell/Git Bash profile is loaded, restart your terminal/IDE, or run 'git by setup --system'"
+		}
+		fmt.Fprintf(a.stdout, "    %s Active in $PATH: shadowed by %s (%s)\n", p.yellow("[WARN]"), diag.FirstGitInPath, hint)
+	} else {
+		fmt.Fprintf(a.stdout, "    %s Active in $PATH: %s not found ahead of system git\n", p.yellow("[WARN]"), diag.ShimDir)
+	}
+
+	// 2. Downstream Real Git & Shell Profiles
+	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("2. Real Git & Shell Profiles"))
+	if diag.RealGitPath != "" {
+		verSuffix := ""
+		if realGitVersion != "" {
+			verSuffix = " (" + realGitVersion + ")"
+		}
+		fmt.Fprintf(a.stdout, "    %s Real git: %s%s\n", p.boldGreen("[OK]"), diag.RealGitPath, verSuffix)
+	} else {
+		fmt.Fprintf(a.stdout, "    %s Real git: not found (%s)\n", p.yellow("[FAIL]"), diag.RealGitError)
+	}
+	configuredProfiles := 0
+	for _, prof := range diag.Profiles {
+		if prof.Configured {
+			configuredProfiles++
+			fmt.Fprintf(a.stdout, "    %s Profile %-18s %s (configured)\n", p.boldGreen("[OK]"), prof.Name+":", prof.Path)
+		} else if prof.Exists {
+			fmt.Fprintf(a.stdout, "    %s Profile %-18s %s (not configured)\n", p.dim("[INFO]"), prof.Name+":", prof.Path)
+		}
+	}
+	if configuredProfiles == 0 && len(diag.Profiles) > 0 {
+		fmt.Fprintf(a.stdout, "    %s No shell profiles contain managed git-by PATH blocks (run 'git by setup')\n", p.dim("[INFO]"))
+	}
+
+	// 3. Passive Environment Probe
+	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("3. Passive Environment Probe"))
+	if disabledByEnv {
+		fmt.Fprintf(a.stdout, "    %s GIT_BY_DISABLE=1 is set (passive shim bypassed in this shell)\n", p.yellow("[INFO]"))
+	}
+	if !probeRes.Detected {
+		fmt.Fprintf(a.stdout, "    %s No AI agent detected in current terminal (plain human commits untouched)\n", p.dim("[INFO]"))
+	} else {
+		fmt.Fprintf(a.stdout, "    %s Harness: %s (source: %s)\n", p.boldGreen("[OK]"), probeRes.Harness, probeRes.HarnessSource)
+		if probeRes.Model != "" {
+			fmt.Fprintf(a.stdout, "    %s Model:   %s (source: %s)\n", p.boldGreen("[OK]"), probeRes.Model, probeRes.ModelSource)
+		} else {
+			fmt.Fprintf(a.stdout, "    %s Model:   (none — harness-only fallback)\n", p.dim("[INFO]"))
 		}
 	}
 
-	// 4. Worktree session & by.author check
+	// 4. Worktree Session & Config
 	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("4. Worktree Session & Config"))
 	if !inRepo {
 		fmt.Fprintf(a.stdout, "    %s Worktree session: not inside a Git repository\n", p.dim("[INFO]"))
@@ -345,20 +405,32 @@ func (a *App) cmdDoctor(args []string) int {
 		switch {
 		case sessionErr != nil:
 			fmt.Fprintf(a.stdout, "    %s Session (%s): corrupt (%v)\n", p.yellow("[FAIL]"), displayPath, sessionErr)
-		case sessionExists && !envMeta.IsEmpty():
-			fmt.Fprintf(a.stdout, "    %s Session: %s + GIT_BY_* env (%s)\n", p.boldGreen("[OK]"), displayPath, summarizeDoctorMeta(sessionMeta))
-		case sessionExists:
-			fmt.Fprintf(a.stdout, "    %s Session: %s (staged: %s)\n", p.boldGreen("[OK]"), displayPath, summarizeDoctorMeta(sessionMeta))
+		case sessionState.Exists && sessionState.Expired:
+			fmt.Fprintf(a.stdout, "    %s Session: %s (expired; run 'git by clear' or 'git by commit')\n", p.yellow("[WARN]"), displayPath)
+		case sessionState.Exists && !envMeta.IsEmpty():
+			fmt.Fprintf(a.stdout, "    %s Session: %s%s + GIT_BY_* env (%s)\n", p.boldGreen("[OK]"), displayPath, formatSessionTTLNote(sessionState, ttl, now), summarizeDoctorMeta(sessionMeta))
+		case sessionState.Exists:
+			fmt.Fprintf(a.stdout, "    %s Session: %s (staged%s: %s)\n", p.boldGreen("[OK]"), displayPath, formatSessionTTLDetail(sessionState, ttl, now), summarizeDoctorMeta(sessionMeta))
 		case !envMeta.IsEmpty():
 			fmt.Fprintf(a.stdout, "    %s Session: %s (clean) + GIT_BY_* env (%s)\n", p.boldGreen("[OK]"), displayPath, summarizeDoctorMeta(sessionMeta))
 		default:
 			fmt.Fprintf(a.stdout, "    %s Session: %s (clean)\n", p.boldGreen("[OK]"), displayPath)
 		}
 
-		if byAuthorErr != nil {
-			fmt.Fprintf(a.stdout, "    %s by.author: %s\n", p.yellow("[FAIL]"), byAuthorDesc)
+		if byEnabledErr != nil {
+			fmt.Fprintf(a.stdout, "    %s by.enabled:    %s\n", p.yellow("[FAIL]"), byEnabledDesc)
 		} else {
-			fmt.Fprintf(a.stdout, "    %s by.author: %s\n", p.boldGreen("[OK]"), byAuthorDesc)
+			fmt.Fprintf(a.stdout, "    %s by.enabled:    %s\n", p.boldGreen("[OK]"), byEnabledDesc)
+		}
+		if byAuthorErr != nil {
+			fmt.Fprintf(a.stdout, "    %s by.author:     %s\n", p.yellow("[FAIL]"), byAuthorDesc)
+		} else {
+			fmt.Fprintf(a.stdout, "    %s by.author:     %s\n", p.boldGreen("[OK]"), byAuthorDesc)
+		}
+		if ttlErr != nil {
+			fmt.Fprintf(a.stdout, "    %s by.sessionTTL: %s\n", p.yellow("[FAIL]"), ttlDesc)
+		} else {
+			fmt.Fprintf(a.stdout, "    %s by.sessionTTL: %s\n", p.boldGreen("[OK]"), ttlDesc)
 		}
 	}
 
@@ -375,117 +447,17 @@ func (a *App) cmdDoctor(args []string) int {
 	return 0
 }
 
-func (a *App) populateSetupEnvDirs(opts *setup.Options) {
-	if a.lookupEnv == nil {
-		return
-	}
-	envTrim := func(key string) string {
-		if v, ok := a.lookupEnv(key); ok {
-			return strings.TrimSpace(v)
-		}
+func queryGitVersion(gitBin string, lookup func(string) (string, bool)) string {
+	cmd := exec.Command(gitBin, "--version")
+	cmd.Env = buildGitCmdEnv(lookup)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err != nil {
 		return ""
 	}
-	opts.DSHHome = envTrim("DSH_HOME")
-	opts.PiAgentDir = envTrim("PI_CODING_AGENT_DIR")
-	opts.OmpAgentDir = envTrim("OMP_CODING_AGENT_DIR")
-	opts.CodexHome = envTrim("CODEX_HOME")
-	opts.CopilotHome = envTrim("COPILOT_HOME")
-	opts.ClineDir = envTrim("CLINE_DIR")
-	opts.KimiHome = envTrim("KIMI_CODE_HOME")
-	opts.HermesHome = envTrim("HERMES_HOME")
-}
-
-func (a *App) printHookHealthSection(p ansiPalette, label string, h git.HookHealth) {
-	cfgDisplay := h.ConfiguredPath
-	if cfgDisplay == "" {
-		cfgDisplay = "(unset)"
-	}
-	var extras []string
-	if h.HuskyDetected {
-		extras = append(extras, "husky detected")
-	}
-	if h.LefthookDetected {
-		extras = append(extras, "lefthook detected")
-	}
-	extraText := ""
-	if len(extras) > 0 {
-		extraText = " [" + strings.Join(extras, ", ") + "]"
-	}
-
-	fmt.Fprintf(a.stdout, "    %s %s hooks: manager=%s core.hooksPath=%s dir=%s%s\n",
-		p.cyan("•"), label, h.Manager, cfgDisplay, h.HooksDir, extraText)
-
-	for _, slot := range h.Hooks {
-		var statusTag string
-		var details []string
-		switch {
-		case slot.Warning != "":
-			statusTag = p.yellow("[WARN]")
-		case slot.Managed && slot.Runnable:
-			statusTag = p.boldGreen("[OK]")
-		case !slot.Exists:
-			statusTag = p.dim("[NONE]")
-		default:
-			statusTag = p.cyan("[INFO]")
-		}
-
-		if !slot.Exists {
-			details = append(details, "not installed")
-		} else {
-			if slot.Managed {
-				details = append(details, "git-by managed")
-			} else {
-				details = append(details, "unmanaged hook")
-			}
-			if slot.Runnable {
-				details = append(details, "runnable")
-			} else {
-				details = append(details, "not runnable")
-			}
-			if slot.Chained {
-				details = append(details, "chained (.git-by-orig)")
-			} else if slot.OrigExists {
-				details = append(details, ".git-by-orig present (not runnable)")
-			}
-		}
-		if slot.Warning != "" {
-			details = append(details, slot.Warning)
-		}
-		fmt.Fprintf(a.stdout, "      %s %-19s %s\n", statusTag, slot.Name, strings.Join(details, "; "))
-	}
-}
-
-func (a *App) printRuleDiagnostics(p ansiPalette, label string, diags []setup.TargetDiagnostic) {
-	absentTools := 0
-	reported := 0
-	for _, d := range diags {
-		isAbsentToolDir := d.Status == setup.StatusMissing && !d.FileExists && strings.HasPrefix(d.Reason, "(")
-		if isAbsentToolDir {
-			absentTools++
-			continue
-		}
-		reported++
-		switch d.Status {
-		case setup.StatusCurrent:
-			fmt.Fprintf(a.stdout, "    %s %s: %s (%s) — current (v%d)\n",
-				p.boldGreen("[OK]"), label, d.DisplayName, d.DisplayPath, d.InstalledVer)
-		case setup.StatusOutdated:
-			fmt.Fprintf(a.stdout, "    %s %s: %s (%s) — outdated (%s)\n",
-				p.yellow("[WARN]"), label, d.DisplayName, d.DisplayPath, d.Reason)
-		case setup.StatusDrifted:
-			fmt.Fprintf(a.stdout, "    %s %s: %s (%s) — drifted (%s)\n",
-				p.yellow("[WARN]"), label, d.DisplayName, d.DisplayPath, d.Reason)
-		case setup.StatusMissing:
-			fmt.Fprintf(a.stdout, "    %s %s: %s (%s) — not configured (%s)\n",
-				p.dim("[INFO]"), label, d.DisplayName, d.DisplayPath, d.Reason)
-		}
-	}
-	if absentTools > 0 {
-		fmt.Fprintf(a.stdout, "    %s %s: %d undetected tool directory/directories skipped\n",
-			p.dim("[INFO]"), label, absentTools)
-	} else if reported == 0 {
-		fmt.Fprintf(a.stdout, "    %s %s: no targets diagnosed\n", p.dim("[INFO]"), label)
-	}
+	line, _, _ := strings.Cut(strings.TrimSpace(out.String()), "\n")
+	return strings.TrimSpace(line)
 }
 
 func summarizeDoctorMeta(m provenance.Metadata) string {
@@ -517,67 +489,15 @@ func summarizeDoctorMeta(m provenance.Metadata) string {
 	return strings.Join(parts, " ")
 }
 
-func toDoctorJSONHooks(h git.HookHealth) doctorJSONHooks {
-	out := doctorJSONHooks{
-		ConfiguredPath:       h.ConfiguredPath,
-		HooksDir:             h.HooksDir,
-		HooksDirExists:       h.HooksDirExists,
-		Manager:              string(h.Manager),
-		HuskyDetected:        h.HuskyDetected,
-		LefthookDetected:     h.LefthookDetected,
-		AllManaged:           h.AllManaged,
-		AnyManaged:           h.AnyManaged,
-		HasUnchainedConflict: h.HasUnchainedConflict,
-		Hooks:                make([]doctorJSONHookSlot, 0, len(h.Hooks)),
-	}
-	for _, s := range h.Hooks {
-		out.Hooks = append(out.Hooks, doctorJSONHookSlot{
-			Name:         s.Name,
-			Path:         s.Path,
-			Exists:       s.Exists,
-			Runnable:     s.Runnable,
-			Managed:      s.Managed,
-			OrigPath:     s.OrigPath,
-			OrigExists:   s.OrigExists,
-			OrigRunnable: s.OrigRunnable,
-			Chained:      s.Chained,
-			Warning:      s.Warning,
-		})
-	}
-	return out
-}
-
-func toDoctorJSONRules(diags []setup.TargetDiagnostic) []doctorJSONRule {
-	if len(diags) == 0 {
-		return nil
-	}
-	out := make([]doctorJSONRule, 0, len(diags))
-	for _, d := range diags {
-		out = append(out, doctorJSONRule{
-			AgentID:         d.AgentID,
-			DisplayName:     d.DisplayName,
-			Path:            d.Path,
-			DisplayPath:     d.DisplayPath,
-			FileExists:      d.FileExists,
-			HasManagedBlock: d.HasManagedBlock,
-			Status:          string(d.Status),
-			InstalledVer:    d.InstalledVer,
-			ExpectedVer:     d.ExpectedVer,
-			Reason:          d.Reason,
-		})
-	}
-	return out
-}
-
 func (a *App) printDoctorHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   git by doctor [--json] [--no-color] [--strict] [-h | --help]
 
-Diagnoses git-by installation health:
-  1. Checks whether 'git-by' is discoverable in $PATH
-  2. Inspects global & repo-local core.hooksPath, Husky/Lefthook, and .git-by-orig chaining
-  3. Checks installed Agent rule blocks for outdated template versions or drift
-  4. Reports worktree by-session.json, GIT_BY_* env state, and by.author setting
+Diagnoses git-by PATH shim installation health:
+  1. Checks git-by and ~/.git-by/shims/git presence, version match, and $PATH precedence
+  2. Verifies downstream real git binary and managed shell profile blocks
+  3. Reports live passive environment probe results (sanitized: keys/names only)
+  4. Reports worktree by-session.json (with TTL), GIT_BY_* env, by.enabled, and by.author
 
 Flags:
   --json       Output structured JSON diagnostic report

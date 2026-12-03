@@ -5,7 +5,6 @@ package e2e
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -1068,152 +1067,93 @@ func TestF9_Check_Tier2(t *testing.T) {
 func TestF10_Doctor_Tier1(t *testing.T) {
 	t.Run("T1-F10-01_HealthyRepoReportsAllSections", func(t *testing.T) {
 		env := NewTestEnv(t)
-		repo := env.InitRepo("repo")
+		shimDir, _ := env.InstallShim(t)
+		shimEnv := env.WithShimFirstPATH(shimDir)
+		repo := shimEnv.InitRepo("repo")
 		repo.CommitHuman(t, "init.txt", "ok\n", "init")
-		repo.WriteFile(t, "AGENTS.md", "# Rules\n")
-		repo.MustGitBy(t, "setup", "--project", "--yes")
-		repo.MustGitBy(t, "hook", "install")
 
-		res := repo.GitBy("doctor")
-		res.RequireSuccess(t, "git by doctor in healthy repo")
+		res := repo.GitBy("doctor", "--strict", "--no-color")
+		res.RequireSuccess(t, "git by doctor --strict in healthy shim repo")
 
 		out := StripANSI(res.Combined())
 		if !containsAnyFold(out, "path", "git-by") {
 			t.Errorf("doctor output missing PATH section:\n%s", out)
 		}
-		if !containsAnyFold(out, "hook", "prepare-commit-msg") {
-			t.Errorf("doctor output missing hooks section:\n%s", out)
+		if !containsAnyFold(out, "shim binary", "shim version", "active in $path") {
+			t.Errorf("doctor output missing shim section:\n%s", out)
 		}
-		if !containsAnyFold(out, "agents.md", "rule", "template") {
-			t.Errorf("doctor output missing agent rules section:\n%s", out)
+		if !containsAnyFold(out, "real git") {
+			t.Errorf("doctor output missing real git section:\n%s", out)
+		}
+		if !containsAnyFold(out, "probe") {
+			t.Errorf("doctor output missing passive probe section:\n%s", out)
 		}
 		if !containsAnyFold(out, "session", "by-session.json") {
 			t.Errorf("doctor output missing worktree session section:\n%s", out)
 		}
 	})
 
-	t.Run("T1-F10-02_DetectsHooksPathAndChaining", func(t *testing.T) {
-		chainingPositiveRe := regexp.MustCompile(`(?i)(?:git-by-orig|\bchained\b)`)
+	t.Run("T1-F10-02_DetectsShadowedShimAndVersionMismatch", func(t *testing.T) {
+		env := NewTestEnv(t)
+		shimDir, _ := env.InstallShim(t)
+		repo := env.InitRepo("repo")
+		repo.CommitHuman(t, "init.txt", "ok\n", "init")
 
-		t.Run("LocalHusky", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
+		// 1) Without shimDir ahead of system git, doctor warns about shadowing.
+		shadowRes := repo.GitBy("doctor", "--strict", "--no-color")
+		shadowRes.RequireFailure(t, "doctor --strict when shim shadowed by system git")
+		shadowOut := StripANSI(shadowRes.Combined())
+		if !containsAnyFold(shadowOut, "shadowed", "not found ahead", "setup") {
+			t.Errorf("doctor should flag shim shadowing:\n%s", shadowOut)
+		}
 
-			repo.WriteFile(t, ".husky/prepare-commit-msg", "#!/bin/sh\necho husky-user\n")
-			if err := os.Chmod(filepath.Join(repo.Dir, ".husky", "prepare-commit-msg"), 0o755); err != nil {
-				t.Fatalf("chmod husky hook: %v", err)
-			}
-			repo.MustGit(t, "config", "core.hooksPath", ".husky")
-			repo.MustGitBy(t, "hook", "install")
+		// 2) With shimDir ahead of system git, but stale shim-version, doctor flags mismatch.
+		shimEnv := env.WithShimFirstPATH(shimDir)
+		shimRepo := &TestRepo{Dir: repo.Dir, Env: shimEnv}
+		env.WriteHomeFile(t, ".git-by/shim-version", "0.0.1-stale\n")
 
-			res := repo.GitBy("doctor")
-			res.RequireSuccess(t, "git by doctor with chained .husky hooksPath")
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "husky", ".husky") {
-				t.Errorf("doctor should report Husky hooksPath:\n%s", out)
-			}
-			if !chainingPositiveRe.MatchString(out) {
-				t.Errorf("doctor should report chained .git-by-orig hook status:\n%s", out)
-			}
-			if containsAnyFold(out, "not chained", "unchained", "chaining: none", "chaining: disabled", "chaining: missing", "chaining: not configured") {
-				t.Errorf("doctor should not report Husky hook chaining as unchained or disabled:\n%s", out)
-			}
-		})
+		mismatchRes := shimRepo.GitBy("doctor", "--strict", "--no-color")
+		mismatchRes.RequireFailure(t, "doctor --strict on stale shim version")
+		mismatchOut := StripANSI(mismatchRes.Combined())
+		if !containsAnyFold(mismatchOut, "mismatch", "0.0.1-stale") {
+			t.Errorf("doctor should flag shim version mismatch:\n%s", mismatchOut)
+		}
 
-		t.Run("GlobalHooksPath", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
-
-			globalHookPath := env.WriteHomeFile(t, ".config/git/hooks/prepare-commit-msg", "#!/bin/sh\necho global-user-hook\n")
-			if err := os.Chmod(globalHookPath, 0o755); err != nil {
-				t.Fatalf("chmod global hook: %v", err)
-			}
-			repo.MustGitBy(t, "hook", "install", "--global")
-
-			res := repo.GitBy("doctor")
-			res.RequireSuccess(t, "git by doctor with global core.hooksPath")
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "global", ".config/git/hooks") {
-				t.Errorf("doctor should report global core.hooksPath:\n%s", out)
-			}
-			if !chainingPositiveRe.MatchString(out) {
-				t.Errorf("doctor should report global hook chaining status:\n%s", out)
-			}
-			if containsAnyFold(out, "not chained", "unchained", "chaining: none", "chaining: disabled", "chaining: missing", "chaining: not configured") {
-				t.Errorf("doctor should not report global hook chaining as unchained or disabled:\n%s", out)
-			}
-		})
-
-		t.Run("LefthookChaining", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
-
-			repo.WriteFile(t, "lefthook.yml", "prepare-commit-msg:\n  commands:\n    check:\n      run: echo lefthook-check\n")
-			repo.WriteFile(t, ".git/hooks/prepare-commit-msg", "#!/bin/sh\n# lefthook\nlefthook run prepare-commit-msg \"$@\"\n")
-			if err := os.Chmod(filepath.Join(repo.Dir, ".git", "hooks", "prepare-commit-msg"), 0o755); err != nil {
-				t.Fatalf("chmod lefthook hook: %v", err)
-			}
-			repo.MustGitBy(t, "hook", "install")
-
-			res := repo.GitBy("doctor")
-			res.RequireSuccess(t, "git by doctor with chained Lefthook hook")
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "lefthook") {
-				t.Errorf("doctor should report Lefthook status:\n%s", out)
-			}
-			if !chainingPositiveRe.MatchString(out) {
-				t.Errorf("doctor should report chained Lefthook .git-by-orig status:\n%s", out)
-			}
-			if containsAnyFold(out, "not chained", "unchained", "chaining: none", "chaining: disabled", "chaining: missing", "chaining: not configured") {
-				t.Errorf("doctor should not report Lefthook hook chaining as unchained or disabled:\n%s", out)
-			}
-		})
+		// 3) Re-running setup repairs version stamp so doctor --strict passes.
+		shimEnv.RunBinary(repo.Dir, nil, "", "setup", "--no-path", "--no-color").RequireSuccess(t, "repair shim via setup")
+		shimRepo.GitBy("doctor", "--strict", "--no-color").RequireSuccess(t, "doctor --strict after shim repair")
 	})
 
-	t.Run("T1-F10-03_DetectsOutdatedAndDriftedRules", func(t *testing.T) {
-		t.Run("OutdatedLegacyBlock", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
-			repo.WriteFile(t, "AGENTS.md", "# Project\n\n<!-- git-by:start -->\n## Legacy\nanthropic/claude-sonnet-4-5\n<!-- git-by:end -->\n")
+	t.Run("T1-F10-03_ReportsSanitizedProbeAndNeverLeaksSecrets", func(t *testing.T) {
+		env := NewTestEnv(t)
+		shimDir, _ := env.InstallShim(t)
+		shimEnv := env.WithShimFirstPATH(shimDir)
+		repo := shimEnv.InitRepo("repo")
+		repo.CommitHuman(t, "init.txt", "ok\n", "init")
 
-			res := repo.GitBy("doctor")
-			if strings.Contains(res.Combined(), "panic:") {
-				t.Fatalf("doctor panicked on legacy rule block:\n%s", res.Combined())
-			}
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "outdated", "legacy", "upgrade", "stale", "drift", "mismatch", "old") {
-				t.Errorf("doctor should flag legacy unversioned rule block in AGENTS.md:\n%s", out)
-			}
-		})
+		const secretVal = "top-secret-csrf-token-99999"
+		res := repo.GitByEnv(map[string]string{
+			"ANTIGRAVITY_AGENT":           "1",
+			"ANTIGRAVITY_CONVERSATION_ID": secretVal,
+			"ANTIGRAVITY_CSRF_TOKEN":      secretVal,
+		}, "", "doctor", "--json")
+		res.RequireSuccess(t, "git by doctor --json with probe env")
 
-		t.Run("DriftedManagedBlock", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
-			repo.WriteFile(t, "AGENTS.md", "# Project\n")
-			repo.MustGitBy(t, "setup", "--project", "--yes")
-
-			// Mutate content inside managed block to simulate manual drift.
-			current := repo.ReadFile(t, "AGENTS.md")
-			drifted := strings.Replace(current, "claude-sonnet-5.5", "drifted-custom-edit", 1)
-			if drifted == current {
-				drifted = strings.Replace(current, "<!-- git-by:end -->", "manual drift line\n<!-- git-by:end -->", 1)
-			}
-			repo.WriteFile(t, "AGENTS.md", drifted)
-
-			res := repo.GitBy("doctor")
-			if strings.Contains(res.Combined(), "panic:") {
-				t.Fatalf("doctor panicked on drifted rule block:\n%s", res.Combined())
-			}
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "drift", "modified", "outdated", "mismatch", "stale", "differ") {
-				t.Errorf("doctor should flag drifted rule block in AGENTS.md:\n%s", out)
-			}
-		})
+		if strings.Contains(res.Combined(), secretVal) {
+			t.Fatalf("doctor --json leaked raw secret env value:\n%s", res.Combined())
+		}
+		var rep struct {
+			Healthy bool `json:"healthy"`
+			Probe   struct {
+				Detected      bool   `json:"detected"`
+				Harness       string `json:"harness"`
+				HarnessSource string `json:"harness_source"`
+			} `json:"probe"`
+		}
+		AssertValidJSON(t, []byte(res.Stdout), &rep)
+		if !rep.Healthy || !rep.Probe.Detected || rep.Probe.Harness != "antigravity" {
+			t.Fatalf("unexpected doctor JSON probe report: %+v\nraw:\n%s", rep, res.Stdout)
+		}
 	})
 
 	t.Run("T1-F10-04_DetectsActiveWorktreeSession", func(t *testing.T) {
@@ -1271,7 +1211,7 @@ func TestF10_Doctor_Tier2(t *testing.T) {
 		if !containsAnyFold(out, "path", "git-by") {
 			t.Errorf("doctor outside repo should still report PATH check:\n%s", out)
 		}
-		if !containsAnyFold(out, "not a git", "outside", "no git", "not in a git") {
+		if !containsAnyFold(out, "not a git", "not inside a git", "outside", "no git", "not in a git") {
 			t.Errorf("doctor outside repo should note non-git directory:\n%s", out)
 		}
 	})
@@ -1315,42 +1255,35 @@ func TestF10_Doctor_Tier2(t *testing.T) {
 		}
 	})
 
-	t.Run("T2-F10-04_BrokenHooksPathAndUnchainedHusky", func(t *testing.T) {
-		t.Run("MissingHooksPathDir", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
-			repo.MustGit(t, "config", "core.hooksPath", "./does-not-exist-hooks")
+	t.Run("T2-F10-04_ExpiredSessionAndInvalidByConfig", func(t *testing.T) {
+		env := NewTestEnv(t)
+		shimDir, _ := env.InstallShim(t)
+		shimEnv := env.WithShimFirstPATH(shimDir)
+		repo := shimEnv.InitRepo("repo")
+		repo.CommitHuman(t, "init.txt", "ok\n", "init")
 
-			res := repo.GitBy("doctor")
-			if strings.Contains(res.Combined(), "panic:") {
-				t.Fatalf("doctor panicked on missing hooksPath:\n%s", res.Combined())
-			}
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "missing", "not exist", "does not exist", "not found", "broken", "invalid", "warn", "fail", "error") {
-				t.Errorf("doctor should flag missing core.hooksPath directory:\n%s", out)
-			}
-		})
+		// Write an expired session timestamp (>12h ago).
+		sessPath := repo.SessionPath(t)
+		expiredJSON := `{"implementers":["anthropic/claude-sonnet-5.5"],"updated_at":"2020-01-01T00:00:00Z"}`
+		if err := os.WriteFile(sessPath, []byte(expiredJSON), 0o644); err != nil {
+			t.Fatalf("write expired session: %v", err)
+		}
 
-		t.Run("UnchainedHuskyHook", func(t *testing.T) {
-			env := NewTestEnv(t)
-			repo := env.InitRepo("repo")
-			repo.CommitHuman(t, "init.txt", "ok\n", "init")
-			repo.WriteFile(t, ".husky/prepare-commit-msg", "#!/bin/sh\necho only-husky\n")
-			if err := os.Chmod(filepath.Join(repo.Dir, ".husky", "prepare-commit-msg"), 0o755); err != nil {
-				t.Fatalf("chmod husky hook: %v", err)
-			}
-			repo.MustGit(t, "config", "core.hooksPath", ".husky")
+		res := repo.GitBy("doctor", "--strict", "--no-color")
+		res.RequireFailure(t, "doctor --strict with expired session")
+		out := StripANSI(res.Combined())
+		if !containsAnyFold(out, "expired") {
+			t.Errorf("doctor should flag expired session:\n%s", out)
+		}
 
-			res := repo.GitBy("doctor")
-			if strings.Contains(res.Combined(), "panic:") {
-				t.Fatalf("doctor panicked on unchained Husky hook:\n%s", res.Combined())
-			}
-			out := StripANSI(res.Combined())
-			if !containsAnyFold(out, "unchained", "not chained", "missing git-by", "without git-by", "unmanaged", "not invoke", "warn", "fail", "error") {
-				t.Errorf("doctor should flag unchained Husky hook:\n%s", out)
-			}
-		})
+		// Invalid by.sessionTTL triggers warning.
+		repo.MustGitBy(t, "clear")
+		repo.MustGit(t, "config", "by.sessionTTL", "not-a-duration")
+		resTTL := repo.GitBy("doctor", "--strict", "--no-color")
+		resTTL.RequireFailure(t, "doctor --strict with invalid by.sessionTTL")
+		if !containsAnyFold(StripANSI(resTTL.Combined()), "invalid", "sessionttl") {
+			t.Errorf("doctor should flag invalid by.sessionTTL:\n%s", resTTL.Combined())
+		}
 	})
 
 	t.Run("T2-F10-05_UnexpectedPositionalArg", func(t *testing.T) {

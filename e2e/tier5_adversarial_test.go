@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,153 +35,125 @@ func TestTier5_CheckFlagInjectionBlocked(t *testing.T) {
 	}
 }
 
-func TestTier5_HarnessHookBypasses(t *testing.T) {
-	t.Run("cd_subrepo_from_nongit_and_enclosing_parent", func(t *testing.T) {
+func TestTier5_ShimTargetIsolationAndFailOpen(t *testing.T) {
+	t.Run("prefix_cd_and_git_dir_target_subrepo_without_parent_pollution", func(t *testing.T) {
 		env := NewTestEnv(t)
-		mainRepo := env.InitRepo("main-repo")
-		mainRepo.CommitHuman(t, "root.txt", "root\n", "chore: root")
+		shimDir, _ := env.InstallShim(t)
+		shimEnv := env.WithShimFirstPATH(shimDir)
 
-		// Nested git repository inside main-repo.
-		nestedDir := filepath.Join(mainRepo.Dir, "sub-repo")
-		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		mainRepo := shimEnv.InitRepo("main-repo")
+		mainRepo.CommitHuman(t, "root.txt", "root\n", "chore: root")
+		mainRepo.MustGitBy(t, "set", "impl", "openai/gpt-6-astra")
+
+		subDir := filepath.Join(mainRepo.Dir, "sub-repo")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		nestedRepo := &TestRepo{Dir: nestedDir, Env: env}
-		nestedRepo.MustGit(t, "init", "-b", "main")
-		nestedRepo.MustGit(t, "config", "user.name", "Alice Lovelace")
-		nestedRepo.MustGit(t, "config", "user.email", "alice@example.com")
+		subRepo := &TestRepo{Dir: subDir, Env: shimEnv}
+		subRepo.MustGit(t, "init", "-b", "main")
+		subRepo.MustGit(t, "config", "user.name", "Alice Lovelace")
+		subRepo.MustGit(t, "config", "user.email", "alice@example.com")
+		subRepo.WriteFile(t, "sub.txt", "sub\n")
+		subRepo.MustGit(t, "add", "sub.txt")
 
-		// Standalone subrepo under non-git WorkRoot.
-		standRepo := env.InitRepo("standalone-sub")
+		// Run `git -C sub-repo commit` from enclosing mainRepo under Claude env:
+		// sub-repo must get Claude attribution, while mainRepo's staged session remains untouched!
+		shimEnv.RunGit(mainRepo.Dir, map[string]string{
+			"CLAUDECODE":      "1",
+			"ANTHROPIC_MODEL": "anthropic/claude-sonnet-5.5",
+		}, "", "-C", "sub-repo", "commit", "-m", "feat: sub via -C").RequireSuccess(t, "git -C sub-repo commit")
 
-		// 1. cd standalone-sub && git commit from non-git WorkRoot.
-		p1, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": `cd standalone-sub && git commit -m "sub"`},
-			"cwd":             env.WorkRoot,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res1 := env.RunGitBy(env.WorkRoot, nil, string(p1), "harness-hook", "claude")
-		res1.RequireSuccess(t, "harness-hook cd from non-git parent")
-		if !strings.Contains(res1.Stdout, `"updatedInput"`) || !strings.Contains(res1.Stdout, "git by commit") {
-			t.Fatalf("expected updatedInput rewrite, got:\n%s", res1.Stdout)
+		subShow := subRepo.CommitShow(t, "HEAD")
+		if !strings.Contains(subShow, "X-Agent-Implementer: anthropic/claude-sonnet-5.5") || strings.Contains(subShow, "gpt-6-astra") {
+			t.Fatalf("sub-repo commit contaminated by parent session:\n%s", subShow)
 		}
-		if _, ok := standRepo.ReadSession(t); !ok {
-			t.Fatalf("standalone-sub missing by-session.json")
+		mainSess, ok := mainRepo.ReadSession(t)
+		if !ok {
+			t.Fatalf("main-repo session was unexpectedly cleared by -C sub-repo commit")
 		}
-
-		// 2. cd sub-repo && git commit from enclosing main-repo must NOT pollute main-repo.
-		p2, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": `cd sub-repo && git commit -m "nested"`},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res2 := mainRepo.GitByEnv(nil, string(p2), "harness-hook", "claude")
-		res2.RequireSuccess(t, "harness-hook cd into nested sub-repo")
-		if !strings.Contains(res2.Stdout, `"updatedInput"`) {
-			t.Fatalf("expected updatedInput rewrite, got:\n%s", res2.Stdout)
-		}
-		if _, ok := mainRepo.ReadSession(t); ok {
-			t.Fatalf("main-repo by-session.json must NOT be polluted by cd sub-repo")
-		}
-		if _, ok := nestedRepo.ReadSession(t); !ok {
-			t.Fatalf("nested sub-repo missing by-session.json")
+		if impls := w4SliceStrings(mainSess, "implementers"); len(impls) != 1 || impls[0] != "openai/gpt-6-astra" {
+			t.Fatalf("main-repo session mutated: %v", mainSess)
 		}
 
-		// 3. Dynamic cd $DIR && git commit must block deterministically without polluting main-repo.
-		p3, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": `cd $DIR && git commit -m "dyn"`},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res3 := mainRepo.GitByEnv(nil, string(p3), "harness-hook", "claude")
-		res3.RequireSuccess(t, "harness-hook dynamic cd")
-		if !strings.Contains(res3.Stdout, `"deny"`) || strings.Contains(res3.Stdout, "updatedInput") {
-			t.Fatalf("expected deterministic deny without rewrite, got:\n%s", res3.Stdout)
-		}
-		if _, ok := mainRepo.ReadSession(t); ok {
-			t.Fatalf("dynamic cd polluted main-repo by-session.json")
+		// Explicit --git-dir + --work-tree from non-git WorkRoot targets subRepo accurately.
+		subRepo.WriteFile(t, "sub2.txt", "sub2\n")
+		subRepo.MustGit(t, "add", "sub2.txt")
+		shimEnv.RunGit(env.WorkRoot, map[string]string{
+			"ANTIGRAVITY_AGENT": "1",
+		}, "", "--git-dir", filepath.Join(subRepo.Dir, ".git"), "--work-tree", subRepo.Dir, "commit", "-m", "feat: sub via --git-dir").RequireSuccess(t, "git --git-dir commit")
+
+		subShow2 := subRepo.CommitShow(t, "HEAD")
+		if !strings.Contains(subShow2, "Alice Lovelace by antigravity") || !strings.Contains(subShow2, "Assisted-by: antigravity") {
+			t.Fatalf("sub-repo --git-dir commit missing antigravity attribution:\n%s", subShow2)
 		}
 	})
 
-	t.Run("git_dir_flag_and_env_bypass_blocked_or_targeted", func(t *testing.T) {
+	t.Run("unwritable_temp_dir_fails_open_to_plain_git", func(t *testing.T) {
 		env := NewTestEnv(t)
-		sub := env.InitRepo("sub")
+		shimDir, _ := env.InstallShim(t)
+		shimEnv := env.WithShimFirstPATH(shimDir)
+		repo := shimEnv.InitRepo("failopen-tmp")
 
-		for _, cmdStr := range []string{
-			`git --git-dir=sub/.git commit -m "gd"`,
-			`GIT_DIR=sub/.git git commit -m "env"`,
-		} {
-			_ = os.Remove(sub.SessionPath(t))
-			payload, _ := json.Marshal(map[string]any{
-				"hook_event_name": "PreToolUse",
-				"tool_name":       "Bash",
-				"tool_input":      map[string]any{"command": cmdStr},
-				"cwd":             env.WorkRoot,
-				"model":           "anthropic/claude-sonnet-5.5",
-			})
-			res := env.RunGitBy(env.WorkRoot, nil, string(payload), "harness-hook", "claude")
-			res.RequireSuccess(t, "harness-hook "+cmdStr)
-			if !strings.Contains(res.Stdout, `"updatedInput"`) || !strings.Contains(res.Stdout, "by commit") {
-				t.Fatalf("%q expected updatedInput rewrite, got:\n%s", cmdStr, res.Stdout)
-			}
-			if _, ok := sub.ReadSession(t); !ok {
-				t.Fatalf("%q failed to seed sub/.git/by-session.json", cmdStr)
-			}
+		// Point TMPDIR/TEMP/TMP to a regular file so os.MkdirTemp fails inside Repo.Commit.
+		blockerFile := filepath.Join(env.Root, "not-a-dir")
+		if err := os.WriteFile(blockerFile, []byte("block"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repo.WriteFile(t, "a.txt", "hello\n")
+		repo.MustGit(t, "add", "a.txt")
+		res := shimEnv.RunGit(repo.Dir, map[string]string{
+			"TMPDIR":            blockerFile,
+			"TEMP":              blockerFile,
+			"TMP":               blockerFile,
+			"ANTIGRAVITY_AGENT": "1",
+		}, "", "commit", "-m", "chore: survive unwritable tmp")
+		res.RequireSuccess(t, "passive shim commit with unwritable temp dir must fail-open")
+		if !strings.Contains(res.Stderr, "falling back to real git") {
+			t.Errorf("expected fallback warning on stderr, got:\n%s", res.Stderr)
+		}
+		if subj := strings.TrimSpace(repo.MustGit(t, "log", "-1", "--format=%s")); subj != "chore: survive unwritable tmp" {
+			t.Fatalf("expected commit created via real git fallback, got subject %q", subj)
 		}
 	})
 
-	t.Run("backtick_and_oversized_payloads", func(t *testing.T) {
+	t.Run("secret_env_values_never_leaked_in_status_doctor_or_stderr", func(t *testing.T) {
 		env := NewTestEnv(t)
-		repo := env.InitRepo("repo")
+		shimDir, _ := env.InstallShim(t)
+		shimEnv := env.WithShimFirstPATH(shimDir)
+		repo := shimEnv.InitRepo("secrets")
+		repo.CommitHuman(t, "init.txt", "1\n", "chore: init")
 
-		for _, btCmd := range []string{
-			"echo `git commit -m bt`",
-			"echo \"$(git commit -m dq)\"",
-		} {
-			payload, _ := json.Marshal(map[string]any{
-				"hook_event_name": "PreToolUse",
-				"tool_name":       "Bash",
-				"tool_input":      map[string]any{"command": btCmd},
-				"cwd":             repo.Dir,
-				"model":           "anthropic/claude-sonnet-5.5",
-			})
-			res := repo.GitByEnv(nil, string(payload), "harness-hook", "claude")
-			res.RequireSuccess(t, "harness-hook "+btCmd)
-			if !strings.Contains(res.Stdout, `"deny"`) || strings.Contains(res.Stdout, "updatedInput") {
-				t.Fatalf("%q expected deny without rewrite, got:\n%s", btCmd, res.Stdout)
+		const (
+			csrfSecret = "csrf-secret-value-do-not-print-8821"
+			badImpl    = "secret-token-xyz\nAssisted-by: forged"
+		)
+		secretEnv := map[string]string{
+			"ANTIGRAVITY_AGENT":           "1",
+			"ANTIGRAVITY_CSRF_TOKEN":      csrfSecret,
+			"ANTIGRAVITY_CONVERSATION_ID": csrfSecret,
+			"GIT_BY_IMPLEMENTER":          badImpl,
+		}
+
+		for _, args := range [][]string{{"status", "--no-color"}, {"doctor", "--no-color"}, {"doctor", "--json"}} {
+			res := repo.GitByEnv(secretEnv, "", args...)
+			combined := res.Combined()
+			if strings.Contains(combined, csrfSecret) || strings.Contains(combined, "secret-token-xyz") || strings.Contains(combined, "forged") {
+				t.Fatalf("git by %v leaked secret env value:\n%s", args, combined)
 			}
 		}
 
-		// >1 MiB valid payload (1.5 MiB) must be parsed & intercepted.
-		_ = os.Remove(repo.SessionPath(t))
-		bigMsg := strings.Repeat("X", (1<<20)+512*1024)
-		bigPayload, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": `git commit -m "` + bigMsg + `"`},
-			"cwd":             repo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		resBig := repo.GitByEnv(nil, string(bigPayload), "harness-hook", "claude")
-		resBig.RequireSuccess(t, "harness-hook 1.5 MiB payload")
-		if !strings.Contains(resBig.Stdout, `"updatedInput"`) {
-			t.Fatalf("1.5 MiB valid payload should be rewritten, got len=%d", len(resBig.Stdout))
+		// Passive shim commit also never leaks invalid GIT_BY_IMPLEMENTER value on stderr.
+		repo.WriteFile(t, "s.txt", "2\n")
+		repo.MustGit(t, "add", "s.txt")
+		commitRes := shimEnv.RunGit(repo.Dir, secretEnv, "", "commit", "-m", "feat: sanitized")
+		commitRes.RequireSuccess(t, "shim commit with invalid GIT_BY_IMPLEMENTER")
+		if strings.Contains(commitRes.Combined(), csrfSecret) || strings.Contains(commitRes.Combined(), "secret-token-xyz") {
+			t.Fatalf("shim commit leaked secret env value:\n%s", commitRes.Combined())
 		}
-		if _, ok := repo.ReadSession(t); !ok {
-			t.Fatalf("1.5 MiB valid payload did not seed by-session.json")
-		}
-
-		// >16 MiB payload must fail-closed rather than silent exit 0.
-		huge := `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git commit -m \"` + strings.Repeat("Y", (16<<20)+1024) + `\""}}`
-		resHuge := repo.GitByEnv(nil, huge, "harness-hook", "generic")
-		if resHuge.ExitCode != 2 || strings.TrimSpace(resHuge.Stderr) == "" {
-			t.Fatalf(">16 MiB generic hook expected exit 2 + stderr, got code=%d stderr=%q", resHuge.ExitCode, resHuge.Stderr)
+		show := repo.CommitShow(t, "HEAD")
+		if strings.Contains(show, "forged") || strings.Contains(show, "secret-token-xyz") {
+			t.Fatalf("commit body contained injected trailer:\n%s", show)
 		}
 	})
 }
@@ -316,35 +287,10 @@ func TestTier5_AdversarialInvariants(t *testing.T) {
 		AssertValidXML(t, shieldsBytes)
 	})
 
-	t.Run("setup_unclosed_marker_atomic_with_hooks", func(t *testing.T) {
-		env := NewTestEnv(t)
-		repo := env.InitRepo("repo")
-		const broken = "# Rules\n<!-- git-by:start -->\nunclosed block\n"
-		repo.WriteFile(t, "CLAUDE.md", broken)
-
-		res := repo.GitBy("setup", "--project", "--agent", "claude", "--with-hooks", "--yes")
-		res.RequireFailure(t, "git by setup with unclosed marker and --with-hooks")
-
-		if got := repo.ReadFile(t, "CLAUDE.md"); got != broken {
-			t.Fatalf("CLAUDE.md modified despite unclosed marker failure:\n%s", got)
-		}
-		if _, err := os.Stat(filepath.Join(repo.Dir, ".claude", "settings.json")); !os.IsNotExist(err) {
-			t.Fatalf("hook file .claude/settings.json created despite setup validation failure")
-		}
-	})
-
-	t.Run("concurrent_harness_hook_and_set_under_race", func(t *testing.T) {
+	t.Run("concurrent_set_and_status_under_race", func(t *testing.T) {
 		env := NewTestEnv(t)
 		repo := env.InitRepo("repo")
 		repo.CommitHuman(t, "init.txt", "init\n", "chore: init")
-
-		payload, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": `git commit -m "concurrent"`},
-			"cwd":             repo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
 
 		var wg sync.WaitGroup
 		errs := make(chan string, 16)
@@ -352,9 +298,9 @@ func TestTier5_AdversarialInvariants(t *testing.T) {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				res := repo.GitByEnv(nil, string(payload), "harness-hook", "claude")
+				res := repo.GitBy("set", "impl", "anthropic/claude-sonnet-5.5")
 				if res.ExitCode != 0 {
-					errs <- "harness-hook failed: " + res.Combined()
+					errs <- "set impl failed: " + res.Combined()
 				}
 			}()
 			go func() {
@@ -398,117 +344,6 @@ func TestTier5_AdversarialInvariants(t *testing.T) {
 			t.Fatalf("unexpected ISO week buckets: %+v", rep.Trends)
 		}
 	})
-}
-
-func TestTier5_Iter2_CompoundFlowWrappersGitDirHeredoc(t *testing.T) {
-	env := NewTestEnv(t)
-	mainRepo := env.InitRepo("main-repo")
-	mainRepo.CommitHuman(t, "root.txt", "root\n", "chore: root")
-
-	subDir := filepath.Join(mainRepo.Dir, "sub_repo")
-	if err := os.MkdirAll(subDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	subRepo := &TestRepo{Dir: subDir, Env: env}
-	subRepo.MustGit(t, "init", "-b", "main")
-	subRepo.MustGit(t, "config", "user.name", "Alice Lovelace")
-	subRepo.MustGit(t, "config", "user.email", "alice@example.com")
-
-	plainSub := filepath.Join(mainRepo.Dir, "plain_subdir")
-	if err := os.MkdirAll(plainSub, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Brace group `{ cd sub_repo && git commit -m "x"; }` targets sub_repo ONLY (never pollutes main-repo).
-	pBraceSub, _ := json.Marshal(map[string]any{
-		"hook_event_name": "PreToolUse",
-		"tool_name":       "Bash",
-		"tool_input":      map[string]any{"command": `{ cd sub_repo && git commit -m "x"; }`},
-		"cwd":             mainRepo.Dir,
-		"model":           "anthropic/claude-sonnet-5.5",
-	})
-	resBraceSub := mainRepo.GitByEnv(nil, string(pBraceSub), "harness-hook", "claude")
-	resBraceSub.RequireSuccess(t, "brace group cd sub_repo")
-	if !strings.Contains(resBraceSub.Stdout, `"updatedInput"`) || !strings.Contains(resBraceSub.Stdout, "git by commit") {
-		t.Fatalf("expected updatedInput rewrite for brace group, got:\n%s", resBraceSub.Stdout)
-	}
-	if _, ok := mainRepo.ReadSession(t); ok {
-		t.Fatalf("brace group cd sub_repo polluted main-repo by-session.json")
-	}
-	if _, ok := subRepo.ReadSession(t); !ok {
-		t.Fatalf("brace group cd sub_repo did not seed sub_repo by-session.json")
-	}
-	_ = os.Remove(subRepo.SessionPath(t))
-
-	// 2. Compound control-flow and shell wrapper vectors must deny without rewrite and without session pollution.
-	denyVectors := []string{
-		`if true; then git commit -m "x"; fi`,
-		`if false; then echo ok; else git commit -m x; fi`,
-		`for i in 1; do git commit -m x; done`,
-		`for d in sub_repo; do cd $d && git commit -m "x"; done`,
-		`while false; do git commit -m x; done`,
-		`case "$x" in a) git commit -m x;; esac`,
-		`eval "git commit -m x"`,
-		`bash -ce "git commit -m x"`,
-		`bash -o errexit -c "git commit -m x"`,
-		`pwsh -NoProfile -Command git commit -m x`,
-		`cmd /c "git commit -m x"`,
-		"sh <<EOF\ngit commit -m x\nEOF",
-	}
-	for _, cmdStr := range denyVectors {
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": cmdStr},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := mainRepo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "harness-hook "+cmdStr)
-		if !strings.Contains(res.Stdout, `"deny"`) || strings.Contains(res.Stdout, "updatedInput") {
-			t.Fatalf("%q expected deny without rewrite, got:\n%s", cmdStr, res.Stdout)
-		}
-		if _, ok := mainRepo.ReadSession(t); ok {
-			t.Fatalf("%q polluted main-repo by-session.json", cmdStr)
-		}
-		if _, ok := subRepo.ReadSession(t); ok {
-			t.Fatalf("%q polluted sub_repo by-session.json", cmdStr)
-		}
-	}
-
-	// 3. --git-dir=plain_subdir must NOT walk upward into main-repo or rewrite.
-	pNonGitDir, _ := json.Marshal(map[string]any{
-		"hook_event_name": "PreToolUse",
-		"tool_name":       "Bash",
-		"tool_input":      map[string]any{"command": `git --git-dir=plain_subdir commit -m "x"`},
-		"cwd":             mainRepo.Dir,
-		"model":           "anthropic/claude-sonnet-5.5",
-	})
-	resGD := mainRepo.GitByEnv(nil, string(pNonGitDir), "harness-hook", "claude")
-	resGD.RequireSuccess(t, "harness-hook --git-dir=plain_subdir")
-	if strings.Contains(resGD.Stdout, "updatedInput") {
-		t.Fatalf("--git-dir=plain_subdir unexpectedly rewrote command:\n%s", resGD.Stdout)
-	}
-	if _, ok := mainRepo.ReadSession(t); ok {
-		t.Fatalf("--git-dir=plain_subdir polluted main-repo by-session.json")
-	}
-
-	// 4. Non-shell heredoc data body must NOT be rewritten and must NOT touch by-session.json.
-	pHeredoc, _ := json.Marshal(map[string]any{
-		"hook_event_name": "PreToolUse",
-		"tool_name":       "Bash",
-		"tool_input":      map[string]any{"command": "cat <<EOF\ngit commit -m not_a_cmd\nEOF"},
-		"cwd":             mainRepo.Dir,
-		"model":           "anthropic/claude-sonnet-5.5",
-	})
-	resHD := mainRepo.GitByEnv(nil, string(pHeredoc), "harness-hook", "claude")
-	resHD.RequireSuccess(t, "harness-hook non-shell heredoc")
-	if strings.TrimSpace(resHD.Stdout) != "" {
-		t.Fatalf("non-shell heredoc expected empty allow output, got:\n%s", resHD.Stdout)
-	}
-	if _, ok := mainRepo.ReadSession(t); ok {
-		t.Fatalf("non-shell heredoc created by-session.json")
-	}
 }
 
 func TestTier5_Iter2_LogRenameFlagsAndCheckCoAuthors(t *testing.T) {
@@ -559,198 +394,11 @@ func TestTier5_Iter2_LogRenameFlagsAndCheckCoAuthors(t *testing.T) {
 	}
 }
 
-func TestTier5_Iter3_PosixCFlagsAndCaseSubshells(t *testing.T) {
-	env := NewTestEnv(t)
-	mainRepo := env.InitRepo("main-repo")
-	mainRepo.CommitHuman(t, "root.txt", "root\n", "chore: root")
-
-	subDir := filepath.Join(mainRepo.Dir, "sub_repo")
-	if err := os.MkdirAll(subDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	subRepo := &TestRepo{Dir: subDir, Env: env}
-	subRepo.MustGit(t, "init", "-b", "main")
-	subRepo.MustGit(t, "config", "user.name", "Alice Lovelace")
-	subRepo.MustGit(t, "config", "user.email", "alice@example.com")
-
-	denyVectors := []string{
-		`bash -c -e "git commit -m x"`,
-		`bash -c -- "git commit -m x"`,
-		`sh -c -x "git commit -m x"`,
-		`bash -c -o errexit -- "git commit -m x"`,
-		`(case "$x" in a) git commit -m x;; esac)`,
-		`(case "$x" in (a|b) git commit -m x;; esac)`,
-		`(case "$x" in a) cd sub_repo && git commit -m x;; esac)`,
-		`echo $(case x in a) git commit -m x;; esac)`,
-		`echo "$(case x in a) git commit -m x;; esac)"`,
-		`pwsh -Command git commit -m x`,
-	}
-
-	for _, cmdStr := range denyVectors {
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": cmdStr},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := mainRepo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "harness-hook "+cmdStr)
-		if !strings.Contains(res.Stdout, `"deny"`) || strings.Contains(res.Stdout, "updatedInput") {
-			t.Fatalf("%q expected permissionDecision=deny without updatedInput, got:\n%s", cmdStr, res.Stdout)
-		}
-		if _, ok := mainRepo.ReadSession(t); ok {
-			t.Fatalf("%q polluted main-repo by-session.json", cmdStr)
-		}
-		if _, ok := subRepo.ReadSession(t); ok {
-			t.Fatalf("%q polluted sub_repo by-session.json", cmdStr)
-		}
-	}
-
-	// Preserve `(git commit -m x)` and `(cd sub_repo && git commit -m x)` behavior.
-	pPlainSub, _ := json.Marshal(map[string]any{
-		"hook_event_name": "PreToolUse",
-		"tool_name":       "Bash",
-		"tool_input":      map[string]any{"command": `(git commit -m x)`},
-		"cwd":             mainRepo.Dir,
-		"model":           "anthropic/claude-sonnet-5.5",
-	})
-	resPlainSub := mainRepo.GitByEnv(nil, string(pPlainSub), "harness-hook", "claude")
-	resPlainSub.RequireSuccess(t, "harness-hook (git commit -m x)")
-	if !strings.Contains(resPlainSub.Stdout, `"deny"`) || strings.Contains(resPlainSub.Stdout, "updatedInput") {
-		t.Fatalf("(git commit -m x) expected deny without rewrite, got:\n%s", resPlainSub.Stdout)
-	}
-	if _, ok := mainRepo.ReadSession(t); !ok {
-		t.Fatalf("(git commit -m x) should seed main-repo by-session.json")
-	}
-	_ = os.Remove(mainRepo.SessionPath(t))
-
-	pSubCD, _ := json.Marshal(map[string]any{
-		"hook_event_name": "PreToolUse",
-		"tool_name":       "Bash",
-		"tool_input":      map[string]any{"command": `(cd sub_repo && git commit -m x)`},
-		"cwd":             mainRepo.Dir,
-		"model":           "anthropic/claude-sonnet-5.5",
-	})
-	resSubCD := mainRepo.GitByEnv(nil, string(pSubCD), "harness-hook", "claude")
-	resSubCD.RequireSuccess(t, "harness-hook (cd sub_repo && git commit -m x)")
-	if !strings.Contains(resSubCD.Stdout, `"deny"`) || strings.Contains(resSubCD.Stdout, "updatedInput") {
-		t.Fatalf("(cd sub_repo && git commit -m x) expected deny without rewrite, got:\n%s", resSubCD.Stdout)
-	}
-	if _, ok := mainRepo.ReadSession(t); ok {
-		t.Fatalf("(cd sub_repo && git commit -m x) polluted main-repo by-session.json")
-	}
-	if _, ok := subRepo.ReadSession(t); !ok {
-		t.Fatalf("(cd sub_repo && git commit -m x) did not seed sub_repo by-session.json")
-	}
-}
-
-func TestTier5_Iter4_HarnessHookHardeningAndLogFlags(t *testing.T) {
+func TestTier5_LogOptionalFlagsDoNotSwallowAI(t *testing.T) {
 	env := NewTestEnv(t)
 	repo := env.InitRepo("repo")
 	repo.CommitHuman(t, "base.txt", "base\n", "chore: human base")
 
-	// 1. Fail-closed deny vectors (here-strings, clustered -o/-O + -c, env -S, pwsh -WindowStyle/-w, escaped letters).
-	denyVectors := []string{
-		`bash <<< "git commit -m x"`,
-		`sh <<< 'git commit -m x'`,
-		`env -i bash <<< "git commit -m x"`,
-		`bash -oc errexit "git commit -m x"`,
-		`env -i bash -oc errexit "git commit -m x"`,
-		`bash -Oc globstar "git commit -m x"`,
-		`env -S "git commit -m x"`,
-		`env --split-string="git commit -m x"`,
-		`pwsh -WindowStyle Hidden -c "git commit -m x"`,
-		`pwsh -w Hidden -c "git commit -m x"`,
-		`g\it commit -m x`,
-		`git c\ommit -m x`,
-		`g\it c\ommit -m x`,
-		"if (( a << 1 )); then git commit -m x; fi",
-	}
-	for _, cmdStr := range denyVectors {
-		_ = os.Remove(repo.SessionPath(t))
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": cmdStr},
-			"cwd":             repo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := repo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "harness-hook "+cmdStr)
-		if !strings.Contains(res.Stdout, `"deny"`) || strings.Contains(res.Stdout, "updatedInput") {
-			t.Fatalf("%q expected deny without updatedInput, got:\n%s", cmdStr, res.Stdout)
-		}
-		if _, ok := repo.ReadSession(t); ok {
-			t.Fatalf("%q polluted by-session.json", cmdStr)
-		}
-	}
-
-	// 2. Benign here-strings remain silent allow with no session mutation.
-	for _, benign := range []string{
-		`bash <<< "echo ok"`,
-		`cat <<< "git commit -m x"`,
-	} {
-		_ = os.Remove(repo.SessionPath(t))
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": benign},
-			"cwd":             repo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := repo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "benign "+benign)
-		if strings.TrimSpace(res.Stdout) != "" {
-			t.Fatalf("benign %q expected silent allow, got:\n%s", benign, res.Stdout)
-		}
-		if _, ok := repo.ReadSession(t); ok {
-			t.Fatalf("benign %q created by-session.json", benign)
-		}
-	}
-
-	// 3. Rewritable wrappers, line continuation, --attr-source, arithmetic (( a << 1 )), and Windows exe path.
-	rewriteCases := []struct {
-		cmd         string
-		wantRewrite string
-	}{
-		{`env -- git commit -m x`, `env -- git by commit -m x`},
-		{`exec -a mygit git commit -m x`, `exec -a mygit git by commit -m x`},
-		{`nice -10 git commit -m x`, `nice -10 git by commit -m x`},
-		{`nice --adjustment=10 git commit -m x`, `nice --adjustment=10 git by commit -m x`},
-		{"git \\\ncommit -m x", "git \\\nby commit -m x"},
-		{`git --attr-source HEAD commit -m x`, `git --attr-source HEAD by commit -m x`},
-		{"(( a << 1 ))\ngit commit -m x", "(( a << 1 ))\ngit by commit -m x"},
-		{`"C:\Program Files\Git\bin\git.exe" commit -m x`, `"C:\Program Files\Git\bin\git.exe" by commit -m x`},
-	}
-	for _, tc := range rewriteCases {
-		_ = os.Remove(repo.SessionPath(t))
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": tc.cmd},
-			"cwd":             repo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := repo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "harness-hook "+tc.cmd)
-		var resp map[string]any
-		AssertValidJSON(t, []byte(res.Stdout), &resp)
-		hso := resp["hookSpecificOutput"].(map[string]any)
-		if hso["permissionDecision"] != "allow" {
-			t.Fatalf("%q expected allow rewrite, got %v", tc.cmd, hso)
-		}
-		updated := hso["updatedInput"].(map[string]any)
-		if updated["command"] != tc.wantRewrite {
-			t.Fatalf("%q rewritten = %q, want %q", tc.cmd, updated["command"], tc.wantRewrite)
-		}
-		if _, ok := repo.ReadSession(t); !ok {
-			t.Fatalf("%q did not seed by-session.json", tc.cmd)
-		}
-	}
-	_ = os.Remove(repo.SessionPath(t))
-
-	// 4. git by log optional-value flags must NOT swallow --ai / --human.
 	repo.WriteFile(t, "ai.txt", "ai\n")
 	repo.MustGit(t, "add", "ai.txt")
 	repo.MustGitBy(t, "commit", "--impl", "anthropic/claude-sonnet-5.5", "-m", "feat: ai work")
@@ -772,126 +420,5 @@ func TestTier5_Iter4_HarnessHookHardeningAndLogFlags(t *testing.T) {
 	prettyRes.RequireSuccess(t, "git by log --pretty --ai --oneline")
 	if !strings.Contains(prettyRes.Stdout, "feat: ai work") || strings.Contains(prettyRes.Stdout, "chore: human base") {
 		t.Fatalf("git by log --pretty --ai --oneline unexpected output:\n%s", prettyRes.Stdout)
-	}
-}
-
-func TestTier5_Iter5_CmdPwshRedirSubshellHereStringAndEnvAttachedFlags(t *testing.T) {
-	env := NewTestEnv(t)
-	mainRepo := env.InitRepo("main")
-	mainRepo.CommitHuman(t, "base.txt", "base\n", "chore: base")
-	subRepo := env.InitRepo(filepath.Join("main", "sub_repo"))
-	subRepo.CommitHuman(t, "sub.txt", "sub\n", "chore: sub")
-
-	// 1. Fail-closed deny vectors for cmd/pwsh quoted scripts with redirections/extra args and subshell here-strings/heredocs.
-	denyVectors := []string{
-		`cmd /c "git commit -m x" > NUL`,
-		`cmd /c "git commit -m x" 2>&1`,
-		`cmd /c "git" commit -m x > NUL`,
-		`pwsh -NoProfile -Command "git commit -m x" > NUL`,
-		`pwsh -NoProfile -c "git commit -m x" 2>&1`,
-		`pwsh -NoProfile -c "git commit -m x" extra`,
-		`(bash) <<< "git commit -m x"`,
-		`(sh) <<< 'git commit -m x'`,
-		`cat <<< "git commit -m x" | (bash)`,
-		"(sh) <<EOF\ngit commit -m x\nEOF",
-		"cat <<EOF | (sh)\ngit commit -m x\nEOF",
-	}
-	for _, cmdStr := range denyVectors {
-		_ = os.Remove(mainRepo.SessionPath(t))
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": cmdStr},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := mainRepo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "harness-hook "+cmdStr)
-		if !strings.Contains(res.Stdout, `"deny"`) || strings.Contains(res.Stdout, "updatedInput") {
-			t.Fatalf("%q expected deny without updatedInput, got:\n%s", cmdStr, res.Stdout)
-		}
-		if _, ok := mainRepo.ReadSession(t); ok {
-			t.Fatalf("%q polluted mainRepo by-session.json", cmdStr)
-		}
-	}
-
-	// 2. Benign commands remain silent allow with no session mutation.
-	for _, benign := range []string{
-		`cmd /c "echo ok" > NUL`,
-		`pwsh -NoProfile -c "echo ok" 2>&1`,
-		`(bash) <<< "echo ok"`,
-	} {
-		_ = os.Remove(mainRepo.SessionPath(t))
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": benign},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := mainRepo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "benign "+benign)
-		if strings.TrimSpace(res.Stdout) != "" {
-			t.Fatalf("benign %q expected silent allow, got:\n%s", benign, res.Stdout)
-		}
-		if _, ok := mainRepo.ReadSession(t); ok {
-			t.Fatalf("benign %q created by-session.json", benign)
-		}
-	}
-
-	// 3. Attached env -C<dir> and -u<var> rewrite cleanly and target the exact repo.
-	rewriteCases := []struct {
-		cmd         string
-		wantRewrite string
-		targetRepo  *TestRepo
-		otherRepo   *TestRepo
-	}{
-		{
-			cmd:         `env -C. git commit -m x`,
-			wantRewrite: `env -C. git by commit -m x`,
-			targetRepo:  mainRepo,
-			otherRepo:   subRepo,
-		},
-		{
-			cmd:         `env -Csub_repo git commit -m x`,
-			wantRewrite: `env -Csub_repo git by commit -m x`,
-			targetRepo:  subRepo,
-			otherRepo:   mainRepo,
-		},
-		{
-			cmd:         `env -uFOO git commit -m x`,
-			wantRewrite: `env -uFOO git by commit -m x`,
-			targetRepo:  mainRepo,
-			otherRepo:   subRepo,
-		},
-	}
-	for _, tc := range rewriteCases {
-		_ = os.Remove(mainRepo.SessionPath(t))
-		_ = os.Remove(subRepo.SessionPath(t))
-		p, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse",
-			"tool_name":       "Bash",
-			"tool_input":      map[string]any{"command": tc.cmd},
-			"cwd":             mainRepo.Dir,
-			"model":           "anthropic/claude-sonnet-5.5",
-		})
-		res := mainRepo.GitByEnv(nil, string(p), "harness-hook", "claude")
-		res.RequireSuccess(t, "harness-hook "+tc.cmd)
-		var resp map[string]any
-		AssertValidJSON(t, []byte(res.Stdout), &resp)
-		hso := resp["hookSpecificOutput"].(map[string]any)
-		if hso["permissionDecision"] != "allow" {
-			t.Fatalf("%q expected allow rewrite, got %v", tc.cmd, hso)
-		}
-		updated := hso["updatedInput"].(map[string]any)
-		if updated["command"] != tc.wantRewrite {
-			t.Fatalf("%q rewritten = %q, want %q", tc.cmd, updated["command"], tc.wantRewrite)
-		}
-		if _, ok := tc.targetRepo.ReadSession(t); !ok {
-			t.Fatalf("%q did not seed target repo %s", tc.cmd, tc.targetRepo.Dir)
-		}
-		if _, ok := tc.otherRepo.ReadSession(t); ok {
-			t.Fatalf("%q polluted non-target repo %s", tc.cmd, tc.otherRepo.Dir)
-		}
 	}
 }

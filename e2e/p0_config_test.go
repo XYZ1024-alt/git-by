@@ -9,18 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode"
 )
 
 var (
-	// Matches either a dedicated version comment (e.g. "<!-- git-by:version 1 -->")
-	// or a versioned start marker (e.g. "<!-- git-by:start v1 -->" / "<!-- git-by:start version=1 -->").
-	templateVersionMarkerRe = regexp.MustCompile(`(?i)<!--\s*git-by:(?:version|v|start[^>]*\b(?:v|version)\s*[=:]?\s*v?)\s*v?\d+`)
-	managedStartMarkerRe    = regexp.MustCompile(`<!--\s*git-by:start\b[^>]*-->`)
-	managedEndMarkerRe      = regexp.MustCompile(`<!--\s*git-by:end\b[^>]*-->`)
-	semverVersionLineRe     = regexp.MustCompile(`^git-by version \d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$`)
+	semverVersionLineRe = regexp.MustCompile(`^git-by version \d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$`)
 )
 
 func readRepoFile(t *testing.T, relPath string) string {
@@ -342,260 +338,112 @@ func TestP0_YAMLHygieneAndReadmeAlignment(t *testing.T) {
 	}
 }
 
-// --- F5: Setup Template Alignment & Versioning ---
+// --- F5: PATH Shim Setup Lifecycle & Removed Legacy Commands ---
 
-func TestF5_PromptVersionedAndAligned(t *testing.T) {
+func TestF5_RemovedLegacyCommandsRejected(t *testing.T) {
 	env := NewTestEnv(t)
 
-	promptRes := env.RunGitBy(env.WorkRoot, nil, "", "prompt")
-	promptRes.RequireSuccess(t, "git by prompt")
-	initRes := env.RunGitBy(env.WorkRoot, nil, "", "init-skill")
-	initRes.RequireSuccess(t, "git by init-skill")
-
-	out := NormalizeNewlines(promptRes.Stdout)
-	if out != NormalizeNewlines(initRes.Stdout) {
-		t.Errorf("git by prompt and git by init-skill outputs differ")
-	}
-
-	// T1-F5-01: Managed block markers + version marker.
-	if !managedStartMarkerRe.MatchString(out) {
-		t.Errorf("prompt output missing start marker:\n%s", out)
-	}
-	if !managedEndMarkerRe.MatchString(out) {
-		t.Errorf("prompt output missing end marker:\n%s", out)
-	}
-	if !templateVersionMarkerRe.MatchString(out) {
-		t.Errorf("prompt output missing template version marker (e.g. <!-- git-by:version 1 -->):\n%s", out)
-	}
-
-	// T1-F5-02: README-aligned model examples, NO stale pre-alignment examples.
-	for _, wantModel := range []string{"claude-sonnet-5.5", "gemini-4-carbon", "gpt-6-astra"} {
-		if !strings.Contains(out, wantModel) {
-			t.Errorf("prompt output missing README-aligned model example %q\n%s", wantModel, out)
-		}
-	}
-	for _, staleModel := range []string{"claude-sonnet-4-5", "gemini-3-pro", "gpt-5"} {
-		if strings.Contains(out, staleModel) {
-			t.Errorf("prompt output still contains stale model example %q\n%s", staleModel, out)
+	for _, removed := range []string{"prompt", "init-skill", "hook", "harness-hook"} {
+		res := env.RunGitBy(env.WorkRoot, nil, "", removed)
+		res.RequireFailure(t, "git by "+removed)
+		if !strings.Contains(strings.ToLower(res.Stderr), "unknown command") {
+			t.Errorf("removed command %q expected unknown command error, got:\n%s", removed, res.Combined())
 		}
 	}
 }
 
-func TestF5_SetupProjectIdempotent(t *testing.T) {
+func TestF5_SetupShimIdempotentAndLosslessUninstall(t *testing.T) {
 	env := NewTestEnv(t)
-	repo := env.InitRepo("repo")
-	repo.WriteFile(t, "AGENTS.md", "# Repository Rules\n\nExisting team conventions.\n")
 
-	// T1-F5-03: First setup --project --yes writes versioned block.
-	first := repo.GitBy("setup", "--project", "--yes")
-	first.RequireSuccess(t, "first git by setup --project --yes")
+	// Pre-seed a user shell profile with existing content to verify lossless append & removal.
+	profileRel := ".bashrc"
+	userContent := "# Existing user bash config\nexport FOO=bar\n"
+	env.WriteHomeFile(t, profileRel, userContent)
 
-	afterFirst := repo.ReadFile(t, "AGENTS.md")
-	normFirst := NormalizeNewlines(afterFirst)
-	if !managedStartMarkerRe.MatchString(normFirst) || !managedEndMarkerRe.MatchString(normFirst) {
-		t.Fatalf("AGENTS.md missing managed block markers:\n%s", normFirst)
+	// 1) First `git by setup` installs shim + version stamp + profile PATH block.
+	first := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--no-color")
+	first.RequireSuccess(t, "first git by setup")
+
+	shimName := "git"
+	if runtime.GOOS == "windows" {
+		shimName = "git.exe"
 	}
-	if !templateVersionMarkerRe.MatchString(normFirst) {
-		t.Errorf("AGENTS.md missing template version marker:\n%s", normFirst)
+	if !env.HomeFileExists(".git-by/shims/" + shimName) {
+		t.Fatalf("expected shim binary installed at ~/.git-by/shims/%s", shimName)
 	}
-	if !strings.Contains(normFirst, "Existing team conventions.") {
-		t.Errorf("AGENTS.md lost pre-existing user content:\n%s", normFirst)
-	}
-	if !strings.Contains(normFirst, "claude-sonnet-5.5") {
-		t.Errorf("AGENTS.md missing README-aligned model examples:\n%s", normFirst)
+	if !env.HomeFileExists(".git-by/shim-version") {
+		t.Fatalf("expected version stamp at ~/.git-by/shim-version")
 	}
 
-	// Second run must be byte-for-byte idempotent with no duplicate markers.
-	second := repo.GitBy("setup", "--project", "--yes")
-	second.RequireSuccess(t, "second git by setup --project --yes")
+	afterFirst := env.ReadHomeFile(t, profileRel)
+	if !strings.Contains(afterFirst, "# >>> git-by initialize >>>") || !strings.Contains(afterFirst, "# <<< git-by initialize <<<") {
+		t.Fatalf("expected managed PATH block in %s:\n%s", profileRel, afterFirst)
+	}
+	if !strings.Contains(afterFirst, "export FOO=bar") {
+		t.Fatalf("setup lost pre-existing user content in %s:\n%s", profileRel, afterFirst)
+	}
 
-	afterSecond := repo.ReadFile(t, "AGENTS.md")
+	// 2) Second run must be idempotent with no duplicate managed blocks.
+	second := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--no-color")
+	second.RequireSuccess(t, "second git by setup")
+	afterSecond := env.ReadHomeFile(t, profileRel)
 	if afterSecond != afterFirst {
-		t.Errorf("second setup --project --yes mutated AGENTS.md (not idempotent):\nbefore:\n%s\nafter:\n%s", afterFirst, afterSecond)
+		t.Errorf("second setup mutated %s (not idempotent):\nbefore:\n%s\nafter:\n%s", profileRel, afterFirst, afterSecond)
 	}
-	if count := len(managedStartMarkerRe.FindAllString(afterSecond, -1)); count != 1 {
-		t.Errorf("expected exactly 1 start marker in AGENTS.md, got %d", count)
+	if strings.Count(afterSecond, "# >>> git-by initialize >>>") != 1 {
+		t.Errorf("expected exactly 1 managed block in %s:\n%s", profileRel, afterSecond)
 	}
-	if count := len(managedEndMarkerRe.FindAllString(afterSecond, -1)); count != 1 {
-		t.Errorf("expected exactly 1 end marker in AGENTS.md, got %d", count)
-	}
-}
 
-func TestF5_SetupGlobalClaudeStandalone(t *testing.T) {
-	env := NewTestEnv(t)
-	env.MakeDirInHome(t, ".claude")
-
-	// T1-F5-04: Global Claude setup installs standalone ~/.claude/rules/git-by.md.
-	res := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--global", "--agent", "claude", "--yes")
-	res.RequireSuccess(t, "git by setup --global --agent claude --yes")
-
-	if !env.HomeFileExists(".claude/rules/git-by.md") {
-		t.Fatalf("expected isolated ~/.claude/rules/git-by.md to be created")
+	// 3) `--uninstall` removes shim and managed block while preserving user content.
+	uninstall := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--uninstall", "--no-color")
+	uninstall.RequireSuccess(t, "git by setup --uninstall")
+	if env.HomeFileExists(".git-by/shims/" + shimName) {
+		t.Errorf("expected shim binary removed after --uninstall")
 	}
-	rule := NormalizeNewlines(env.ReadHomeFile(t, ".claude/rules/git-by.md"))
-	if !strings.Contains(rule, "--harness claude-code") {
-		t.Errorf("standalone claude rule missing '--harness claude-code':\n%s", rule)
+	afterUninstall := env.ReadHomeFile(t, profileRel)
+	if strings.Contains(afterUninstall, "# >>> git-by initialize >>>") {
+		t.Errorf("%s still contains managed block after --uninstall:\n%s", profileRel, afterUninstall)
 	}
-	if !templateVersionMarkerRe.MatchString(rule) {
-		t.Errorf("standalone claude rule missing version marker:\n%s", rule)
-	}
-	if !strings.Contains(rule, "claude-sonnet-5.5") {
-		t.Errorf("standalone claude rule missing README-aligned model example:\n%s", rule)
+	if !strings.Contains(afterUninstall, "export FOO=bar") {
+		t.Errorf("%s lost user content after --uninstall:\n%s", profileRel, afterUninstall)
 	}
 }
 
-func TestF5_SetupUninstallPreservesUserMarkdown(t *testing.T) {
-	env := NewTestEnv(t)
-	repo := env.InitRepo("repo")
-
-	const userHeader = "# Team Guidelines\n\nAlways run `go test ./...` before merging.\n"
-	const userFooter = "\n## Release Checklist\n\n- Tag release.\n"
-	repo.WriteFile(t, "AGENTS.md", userHeader+userFooter)
-
-	// Install managed block.
-	installRes := repo.GitBy("setup", "--project", "--yes")
-	installRes.RequireSuccess(t, "setup --project --yes")
-	installed := NormalizeNewlines(repo.ReadFile(t, "AGENTS.md"))
-	if !managedStartMarkerRe.MatchString(installed) {
-		t.Fatalf("expected managed block to be installed:\n%s", installed)
-	}
-
-	// T1-F5-05: Uninstall cleanly removes managed block while preserving surrounding user content.
-	uninstallRes := repo.GitBy("setup", "--project", "--uninstall")
-	uninstallRes.RequireSuccess(t, "setup --project --uninstall")
-	after := NormalizeNewlines(repo.ReadFile(t, "AGENTS.md"))
-
-	if managedStartMarkerRe.MatchString(after) || managedEndMarkerRe.MatchString(after) {
-		t.Errorf("AGENTS.md still contains managed markers after --uninstall:\n%s", after)
-	}
-	if strings.Contains(after, "Git Commit Provenance (`git-by`)") {
-		t.Errorf("AGENTS.md still contains git-by prose after --uninstall:\n%s", after)
-	}
-	if !strings.Contains(after, "Always run `go test ./...` before merging.") ||
-		!strings.Contains(after, "## Release Checklist") {
-		t.Errorf("AGENTS.md lost surrounding user Markdown after --uninstall:\n%s", after)
-	}
-}
-
-func TestF5_EmptyHomeZeroSideEffects(t *testing.T) {
+func TestF5_SetupDryRunNoPathAndValidation(t *testing.T) {
 	env := NewTestEnv(t)
 
-	// T2-P0-01: Empty HOME with no installed agent directories creates zero new dirs/files.
-	res := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--global", "--yes")
-	res.RequireSuccess(t, "git by setup --global --yes in empty HOME")
-
-	if !strings.Contains(res.Stdout, "Configured 0 agent(s)") {
-		t.Errorf("expected 'Configured 0 agent(s)' in output, got:\n%s", res.Stdout)
+	// 1) --dry-run creates zero files in HOME.
+	dry := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--dry-run", "--no-color")
+	dry.RequireSuccess(t, "git by setup --dry-run")
+	if _, err := os.Stat(filepath.Join(env.Home, ".git-by")); !os.IsNotExist(err) {
+		t.Errorf("setup --dry-run unexpectedly created ~/.git-by (err=%v)", err)
 	}
 
-	var unexpected []string
-	err := filepath.WalkDir(env.Home, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	// 2) --no-path installs shim without editing shell profiles.
+	noPath := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--no-path", "--no-color")
+	noPath.RequireSuccess(t, "git by setup --no-path")
+	if env.HomeFileExists(".bashrc") || env.HomeFileExists(".zshenv") {
+		t.Errorf("setup --no-path unexpectedly created shell profile files")
+	}
+
+	// 3) --no-path + --system is mutually exclusive.
+	conflict := env.RunGitBy(env.WorkRoot, nil, "", "setup", "--no-path", "--system")
+	conflict.RequireFailure(t, "git by setup --no-path --system")
+	if strings.TrimSpace(conflict.Stderr) == "" {
+		t.Errorf("expected stderr message for --no-path --system")
+	}
+
+	// 4) Removed legacy flags (--project, --global, --agent) fail cleanly.
+	for _, args := range [][]string{
+		{"setup", "--project"},
+		{"setup", "--global"},
+		{"setup", "--agent", "claude"},
+	} {
+		res := env.RunGitBy(env.WorkRoot, nil, "", args...)
+		res.RequireFailure(t, "git by "+strings.Join(args, " "))
+		if strings.Contains(res.Combined(), "panic:") {
+			t.Errorf("git by %v panicked:\n%s", args, res.Combined())
 		}
-		rel, err := filepath.Rel(env.Home, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." || rel == ".config" {
-			return nil
-		}
-		unexpected = append(unexpected, filepath.ToSlash(rel))
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk isolated home: %v", err)
-	}
-	if len(unexpected) > 0 {
-		t.Errorf("setup --global --yes created unexpected entries in empty HOME: %v", unexpected)
-	}
-}
-
-func TestF5_LegacyBlockUpgradePreservesUTF8AndCRLF(t *testing.T) {
-	env := NewTestEnv(t)
-	repo := env.InitRepo("repo")
-
-	// T2-P0-02: Legacy unversioned block surrounded by UTF-8 and CRLF line endings.
-	prefix := "# 项目规范 — UTF-8 Header 🚀\r\n\r\n保留原有的中文说明与空行。\r\n\r\n"
-	legacyBlock := "<!-- git-by:start -->\r\n## Legacy git-by\r\nanthropic/claude-sonnet-4-5\r\n<!-- git-by:end -->"
-	suffix := "\r\n\r\n## 尾部说明 (Footer ✓)\r\n\r\nEnd of file.\r\n"
-
-	repo.WriteFile(t, "AGENTS.md", prefix+legacyBlock+suffix)
-
-	res := repo.GitBy("setup", "--project", "--yes")
-	res.RequireSuccess(t, "setup --project --yes upgrading legacy block")
-
-	updated := repo.ReadFile(t, "AGENTS.md")
-	if !strings.HasPrefix(updated, prefix) {
-		t.Errorf("upgrade altered UTF-8/CRLF prefix.\nwant prefix:\n%q\ngot:\n%q", prefix, updated)
-	}
-	if !strings.HasSuffix(updated, suffix) {
-		t.Errorf("upgrade altered UTF-8/CRLF suffix.\nwant suffix:\n%q\ngot:\n%q", suffix, updated)
-	}
-	if strings.Contains(updated, "Legacy git-by") || strings.Contains(updated, "claude-sonnet-4-5") {
-		t.Errorf("upgrade left legacy block content behind:\n%s", updated)
-	}
-	if !templateVersionMarkerRe.MatchString(updated) {
-		t.Errorf("upgraded block missing template version marker:\n%s", updated)
-	}
-	if !strings.Contains(updated, "claude-sonnet-5.5") {
-		t.Errorf("upgraded block missing aligned model example:\n%s", updated)
-	}
-	// Verify CRLF consistency across the file (no bare LF).
-	withoutCRLF := strings.ReplaceAll(updated, "\r\n", "")
-	if strings.Contains(withoutCRLF, "\n") {
-		t.Errorf("upgraded CRLF file introduced bare LF line endings:\n%q", updated)
-	}
-}
-
-func TestF5_UnclosedMarkerFailsGracefully(t *testing.T) {
-	env := NewTestEnv(t)
-	repo := env.InitRepo("repo")
-
-	// T2-P0-03: Corrupted / unclosed start marker must fail cleanly without modifying the file.
-	const corrupted = "# Custom Header\n\n<!-- git-by:start -->\n## Broken block without end marker\n\nImportant user notes.\n"
-	repo.WriteFile(t, "AGENTS.md", corrupted)
-
-	res := repo.GitBy("setup", "--project", "--yes")
-	res.RequireFailure(t, "setup --project --yes on unclosed start marker")
-
-	if strings.TrimSpace(res.Combined()) == "" {
-		t.Errorf("expected clear error message on unclosed marker, got empty output")
-	}
-	after := repo.ReadFile(t, "AGENTS.md")
-	if after != corrupted {
-		t.Errorf("setup corrupted/modified AGENTS.md on unclosed marker failure:\nwant:\n%q\ngot:\n%q", corrupted, after)
-	}
-}
-
-func TestF5_ProjectSetupOutsideGitRepoFails(t *testing.T) {
-	env := NewTestEnv(t)
-	nonRepo := filepath.Join(env.Root, "not-a-git-repo")
-	if err := os.MkdirAll(nonRepo, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", nonRepo, err)
-	}
-
-	// T2-P0-05: setup --project outside any git repository exits non-zero cleanly.
-	res := env.RunGitBy(nonRepo, nil, "", "setup", "--project", "--yes")
-	res.RequireFailure(t, "setup --project outside git repo")
-	if strings.TrimSpace(res.Stderr) == "" {
-		t.Errorf("expected error message on stderr, got empty stderr")
-	}
-	if strings.Contains(res.Combined(), "panic:") {
-		t.Errorf("setup --project panicked outside git repo:\n%s", res.Combined())
-	}
-}
-
-func TestF5_GlobalAndProjectMutuallyExclusive(t *testing.T) {
-	env := NewTestEnv(t)
-	repo := env.InitRepo("repo")
-
-	// T2-P0-07: Combining --global and --project exits non-zero cleanly.
-	res := repo.GitBy("setup", "--global", "--project", "--yes")
-	res.RequireFailure(t, "setup --global --project")
-	msg := strings.ToLower(res.Combined())
-	if !strings.Contains(msg, "global") || !strings.Contains(msg, "project") {
-		t.Errorf("expected error mentioning --global and --project, got:\n%s", res.Combined())
 	}
 }
 
@@ -617,8 +465,6 @@ func TestZeroMCP_HelpAndPromptClean(t *testing.T) {
 	env := NewTestEnv(t)
 
 	// T1-NOMCP-02: `git by help` and `git-by --help` / `-h` contain zero MCP references.
-	// Note: `git <subcmd> --help` is intercepted by Git's man/html dispatcher, so test
-	// `git by help` via git and `--help`/`-h` directly against the compiled binary.
 	helpRes := env.RunGitBy(env.WorkRoot, nil, "", "help")
 	helpRes.RequireSuccess(t, "git by help")
 	if strings.Contains(strings.ToLower(helpRes.Combined()), "mcp") {
@@ -631,30 +477,23 @@ func TestZeroMCP_HelpAndPromptClean(t *testing.T) {
 			t.Errorf("git-by %s output contains forbidden 'mcp' reference:\n%s", flag, res.Combined())
 		}
 	}
-
-	// T1-NOMCP-03: prompt / init-skill contain zero MCP references.
-	for _, sub := range []string{"prompt", "init-skill"} {
-		res := env.RunGitBy(env.WorkRoot, nil, "", sub)
-		res.RequireSuccess(t, "git by "+sub)
-		lower := strings.ToLower(res.Combined())
-		if strings.Contains(lower, "mcp") || strings.Contains(lower, "model context protocol") {
-			t.Errorf("git by %s output contains forbidden MCP reference:\n%s", sub, res.Combined())
-		}
-	}
 }
 
 func TestZeroMCP_SetupDryRunAndHelpClean(t *testing.T) {
 	env := NewTestEnv(t)
 	repo := env.InitRepo("repo")
 
-	// T1-NOMCP-04: setup --dry-run --project and setup --help contain zero MCP targets/flags.
+	// T1-NOMCP-04: setup --dry-run and setup --help contain zero MCP targets/flags.
 	for _, args := range [][]string{
-		{"setup", "--dry-run", "--project", "--yes"},
+		{"setup", "--dry-run"},
 		{"setup", "--help"},
 	} {
 		res := repo.GitBy(args...)
 		res.RequireSuccess(t, "git by "+strings.Join(args, " "))
-		lower := strings.ToLower(res.Combined())
+		// Redact t.TempDir() path because it embeds this test's own function name ("TestZeroMCP_...").
+		sanitized := strings.ReplaceAll(res.Combined(), env.Root, "<TMP>")
+		sanitized = strings.ReplaceAll(sanitized, filepath.ToSlash(env.Root), "<TMP>")
+		lower := strings.ToLower(sanitized)
 		if strings.Contains(lower, "mcp") || strings.Contains(lower, "mcpservers") {
 			t.Errorf("git by %v contains forbidden MCP reference:\n%s", args, res.Combined())
 		}

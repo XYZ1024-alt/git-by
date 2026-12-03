@@ -259,26 +259,35 @@ func TestUserIdentityAndEffectiveHooksDir(t *testing.T) {
 		t.Fatalf("Discover: %v", err)
 	}
 
-	// Configured identity takes precedence over env fallback
-	t.Setenv("GIT_AUTHOR_NAME", "Env Fallback Name")
-	t.Setenv("GIT_AUTHOR_EMAIL", "env@fallback.dev")
-	id, err := repo.UserIdentity()
+	// Unset env falls back to git config user.name / user.email.
+	idCfg, err := repo.UserIdentity()
 	if err != nil {
-		t.Fatalf("UserIdentity: %v", err)
+		t.Fatalf("UserIdentity config fallback: %v", err)
 	}
-	if id.Name != "Ada Lovelace" || id.Email != "ada@analytical.engine" {
-		t.Errorf("UserIdentity = %+v, want Ada Lovelace <ada@analytical.engine>", id)
+	if idCfg.Name != "Ada Lovelace" || idCfg.Email != "ada@analytical.engine" {
+		t.Errorf("UserIdentity config = %+v, want Ada Lovelace <ada@analytical.engine>", idCfg)
 	}
 
-	// Fallback to GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL when unset in config
-	mustGit(t, env.repoDir, "config", "--unset", "user.name")
-	mustGit(t, env.repoDir, "config", "--unset", "user.email")
-	idFallback, err := repo.UserIdentity()
+	// GIT_AUTHOR_NAME / GIT_AUTHOR_EMAIL take precedence over git config (native Git order),
+	// and existing git-by attribution suffix on GIT_AUTHOR_NAME is stripped.
+	t.Setenv("GIT_AUTHOR_NAME", "Env Author Name by claude-sonnet-4")
+	t.Setenv("GIT_AUTHOR_EMAIL", "env@priority.dev")
+	idEnv, err := repo.UserIdentity()
 	if err != nil {
-		t.Fatalf("UserIdentity fallback: %v", err)
+		t.Fatalf("UserIdentity env priority: %v", err)
 	}
-	if idFallback.Name != "Env Fallback Name" || idFallback.Email != "env@fallback.dev" {
-		t.Errorf("UserIdentity fallback = %+v, want Env Fallback Name <env@fallback.dev>", idFallback)
+	if idEnv.Name != "Env Author Name" || idEnv.Email != "env@priority.dev" {
+		t.Errorf("UserIdentity env = %+v, want Env Author Name <env@priority.dev>", idEnv)
+	}
+
+	// Bare "by <model>" in GIT_AUTHOR_NAME strips to empty and falls back to git config user.name.
+	t.Setenv("GIT_AUTHOR_NAME", "by cursor")
+	idBareBy, err := repo.UserIdentity()
+	if err != nil {
+		t.Fatalf("UserIdentity bare-by fallback: %v", err)
+	}
+	if idBareBy.Name != "Ada Lovelace" || idBareBy.Email != "env@priority.dev" {
+		t.Errorf("UserIdentity bare-by = %+v, want Ada Lovelace <env@priority.dev>", idBareBy)
 	}
 
 	// EffectiveHooksDir: relative and ~/ expansion
@@ -498,130 +507,6 @@ func TestCommit_PreCommitExitCodeHuskyZeroArgAndPrepareCommitMsgChaining(t *test
 	}
 }
 
-func TestInstallAndUninstallHooks_LocalChainingAndGitByActiveGuard(t *testing.T) {
-	env := setupTestRepo(t)
-	hooksDir := filepath.Join(env.repoDir, ".git", "hooks")
-
-	// Existing user hooks: pre-commit (unmanaged), prepare-commit-msg, and post-commit
-	origLog := filepath.Join(env.root, "orig_hooks.log")
-	binLog := filepath.Join(env.root, "bin_invocations.log")
-
-	writeFile(t, filepath.Join(hooksDir, "pre-commit"), "#!/bin/sh\necho pre-commit >> '"+origLog+"'\n", 0o755)
-	writeFile(t, filepath.Join(hooksDir, "prepare-commit-msg"), "#!/bin/sh\necho orig-pcm >> '"+origLog+"'\n", 0o755)
-	writeFile(t, filepath.Join(hooksDir, "post-commit"), "#!/bin/sh\necho orig-post >> '"+origLog+"'\n", 0o755)
-
-	// Fake `git-by` binary script to observe `hook run <name>` calls during native `git commit`
-	fakeBinDir := filepath.Join(env.root, "bin with spaces")
-	fakeBin := filepath.Join(fakeBinDir, "git-by")
-	fakeBinScript := "#!/bin/sh\necho \"$1 $2 $3\" >> '" + binLog + "'\nif [ \"$2\" = \"run\" ] && [ \"$3\" = \"prepare-commit-msg\" ]; then\n\tgit interpret-trailers --in-place --if-exists replace --trailer 'Assisted-by: hook-model' \"$4\"\nfi\n"
-	writeFile(t, fakeBin, fakeBinScript, 0o755)
-
-	installedDir, err := InstallHooks(env.repoDir, HookScope{BinCmd: fakeBin})
-	if err != nil {
-		t.Fatalf("InstallHooks: %v", err)
-	}
-	if installedDir != hooksDir {
-		t.Errorf("installedDir = %q, want %q", installedDir, hooksDir)
-	}
-
-	// Re-running InstallHooks must be idempotent and NOT clobber .git-by-orig!
-	if _, err := InstallHooks(env.repoDir, HookScope{BinCmd: fakeBin}); err != nil {
-		t.Fatalf("second InstallHooks: %v", err)
-	}
-	origPCMBytes, err := os.ReadFile(filepath.Join(hooksDir, "prepare-commit-msg.git-by-orig"))
-	if err != nil {
-		t.Fatalf("expected prepare-commit-msg.git-by-orig to exist: %v", err)
-	}
-	if strings.Contains(string(origPCMBytes), managedHookMarker) {
-		t.Fatalf("re-install clobbered .git-by-orig with managed hook!")
-	}
-
-	// Flow A: Native `git commit` -> runs orig hooks AND fakeBin hook run prepare-commit-msg + post-commit
-	writeFile(t, filepath.Join(env.repoDir, "one.txt"), "1\n", 0o644)
-	mustGit(t, env.repoDir, "add", "one.txt")
-	mustGit(t, env.repoDir, "commit", "-m", "native commit")
-
-	body1 := mustGit(t, env.repoDir, "log", "-1", "--format=%B")
-	if !strings.Contains(body1, "Assisted-by: hook-model") {
-		t.Errorf("native commit missing hook-injected trailer:\n%s", body1)
-	}
-	gotOrigA, _ := os.ReadFile(origLog)
-	if string(gotOrigA) != "pre-commit\norig-pcm\norig-post\n" {
-		t.Errorf("orig hooks log after native commit = %q", string(gotOrigA))
-	}
-	gotBinA, _ := os.ReadFile(binLog)
-	if string(gotBinA) != "hook run prepare-commit-msg\nhook run post-commit\n" {
-		t.Errorf("bin invocations after native commit = %q", string(gotBinA))
-	}
-
-	// Flow B: `repo.Commit` sets GIT_BY_ACTIVE=1 -> orig hooks STILL run once, fakeBin is SKIPPED (no double execution!)
-	_ = os.Remove(origLog)
-	_ = os.Remove(binLog)
-
-	repo, err := Discover(env.repoDir)
-	if err != nil {
-		t.Fatalf("Discover: %v", err)
-	}
-	writeFile(t, filepath.Join(env.repoDir, "two.txt"), "2\n", 0o644)
-	mustGit(t, env.repoDir, "add", "two.txt")
-	code, err := repo.Commit(CommitRequest{
-		AuthorName:  "Ada Lovelace by direct-model",
-		AuthorEmail: "ada@analytical.engine",
-		Trailers:    []string{"Assisted-by: direct-model"},
-		Args:        []string{"-m", "managed commit"},
-	})
-	if err != nil || code != 0 {
-		t.Fatalf("repo.Commit with installed hooks: code=%d err=%v", code, err)
-	}
-
-	body2 := mustGit(t, env.repoDir, "log", "-1", "--format=%B")
-	if !strings.Contains(body2, "Assisted-by: direct-model") || strings.Contains(body2, "hook-model") {
-		t.Errorf("expected direct-model trailer without double hook execution, got:\n%s", body2)
-	}
-	gotOrigB, _ := os.ReadFile(origLog)
-	if string(gotOrigB) != "pre-commit\norig-pcm\norig-post\n" {
-		t.Errorf("orig hooks log after repo.Commit = %q, want each original hook once", string(gotOrigB))
-	}
-	if _, err := os.Stat(binLog); !os.IsNotExist(err) {
-		gotBinB, _ := os.ReadFile(binLog)
-		t.Errorf("expected GIT_BY_ACTIVE=1 to prevent installed git-by hook run, got: %q", string(gotBinB))
-	}
-
-	// UninstallHooks restores .git-by-orig back to original hooks and leaves pre-commit untouched
-	uninstalledDir, err := UninstallHooks(env.repoDir, HookScope{})
-	if err != nil {
-		t.Fatalf("UninstallHooks: %v", err)
-	}
-	if uninstalledDir != hooksDir {
-		t.Errorf("uninstalledDir = %q, want %q", uninstalledDir, hooksDir)
-	}
-	for _, h := range []string{"prepare-commit-msg", "post-commit"} {
-		restored, err := os.ReadFile(filepath.Join(hooksDir, h))
-		if err != nil {
-			t.Fatalf("expected restored %s: %v", h, err)
-		}
-		if strings.Contains(string(restored), managedHookMarker) {
-			t.Errorf("expected %s restored to original unmanaged hook", h)
-		}
-		if _, err := os.Lstat(filepath.Join(hooksDir, h+".git-by-orig")); !os.IsNotExist(err) {
-			t.Errorf("expected %s.git-by-orig removed after restore", h)
-		}
-	}
-	if _, err := os.Stat(filepath.Join(hooksDir, "pre-commit")); err != nil {
-		t.Errorf("expected unmanaged pre-commit preserved: %v", err)
-	}
-
-	// Calling UninstallHooks again when hooks are unmanaged leaves unmanaged hooks intact
-	if _, err := UninstallHooks(env.repoDir, HookScope{}); err != nil {
-		t.Fatalf("second UninstallHooks: %v", err)
-	}
-	for _, h := range []string{"prepare-commit-msg", "post-commit", "pre-commit"} {
-		if _, err := os.Stat(filepath.Join(hooksDir, h)); err != nil {
-			t.Errorf("expected unmanaged %s still preserved after second UninstallHooks: %v", h, err)
-		}
-	}
-}
-
 func TestCommit_StdinPassthroughAndFailingPrepareCommitMsg(t *testing.T) {
 	env := setupTestRepo(t)
 	repo, err := Discover(env.repoDir)
@@ -669,62 +554,6 @@ func TestCommit_StdinPassthroughAndFailingPrepareCommitMsg(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "pcm rejected") {
 		t.Errorf("expected pcm stderr output, got: %q", stderr.String())
-	}
-}
-
-func TestInstallAndUninstallHooks_Global(t *testing.T) {
-	env := setupTestRepo(t)
-	outsideDir := filepath.Join(env.root, "outside")
-	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
-		t.Fatalf("mkdir outsideDir: %v", err)
-	}
-
-	// 1. Default global hooks dir when core.hooksPath is unset
-	hooksDir, err := InstallHooks(outsideDir, HookScope{Global: true})
-	if err != nil {
-		t.Fatalf("InstallHooks(Global): %v", err)
-	}
-	wantDefault := filepath.Join(env.home, ".config", "git", "hooks")
-	if hooksDir != wantDefault {
-		t.Errorf("global hooksDir = %q, want %q", hooksDir, wantDefault)
-	}
-
-	cfgVal := mustGit(t, outsideDir, "config", "--global", "--get", "core.hooksPath")
-	if cfgVal != wantDefault {
-		t.Errorf("global core.hooksPath = %q, want %q", cfgVal, wantDefault)
-	}
-
-	for _, h := range []string{"prepare-commit-msg", "post-commit"} {
-		data, err := os.ReadFile(filepath.Join(hooksDir, h))
-		if err != nil {
-			t.Fatalf("read global %s: %v", h, err)
-		}
-		if !strings.Contains(string(data), managedHookMarker) || !strings.Contains(string(data), "'git-by' hook run "+h) {
-			t.Errorf("unexpected global %s script:\n%s", h, string(data))
-		}
-	}
-
-	if _, err := UninstallHooks(outsideDir, HookScope{Global: true}); err != nil {
-		t.Fatalf("UninstallHooks(Global): %v", err)
-	}
-	for _, h := range []string{"prepare-commit-msg", "post-commit"} {
-		if _, err := os.Stat(filepath.Join(hooksDir, h)); !os.IsNotExist(err) {
-			t.Errorf("expected global %s removed after UninstallHooks", h)
-		}
-	}
-
-	// 2. Respects existing global core.hooksPath with ~/ expansion
-	mustGit(t, outsideDir, "config", "--global", "core.hooksPath", "~/custom-hooks")
-	customGlobalDir, err := InstallHooks("", HookScope{Global: true})
-	if err != nil {
-		t.Fatalf("InstallHooks(Global ~/custom-hooks): %v", err)
-	}
-	wantCustom := filepath.Join(env.home, "custom-hooks")
-	if customGlobalDir != wantCustom {
-		t.Errorf("customGlobalDir = %q, want %q", customGlobalDir, wantCustom)
-	}
-	if _, err := UninstallHooks("", HookScope{Global: true}); err != nil {
-		t.Fatalf("UninstallHooks(Global ~/custom-hooks): %v", err)
 	}
 }
 
@@ -842,33 +671,25 @@ func TestRenderHookScripts_WindowsAndUnix(t *testing.T) {
 		t.Errorf("linux forward script =\n%q\nwant:\n%q", linuxForward, wantLinuxForward)
 	}
 
-	winOrig := `C:\Users\dev\repo\.git\hooks\prepare-commit-msg.git-by-orig`
-	winManaged := renderManagedHookScript("windows", winOrig, "'git-by'", "prepare-commit-msg")
-	for _, want := range []string{
-		managedHookMarker,
-		"if [ -x 'C:/Users/dev/repo/.git/hooks/prepare-commit-msg.git-by-orig' ]; then",
-		"elif [ -s 'C:/Users/dev/repo/.git/hooks/prepare-commit-msg.git-by-orig' ]; then",
-		"\tsh 'C:/Users/dev/repo/.git/hooks/prepare-commit-msg.git-by-orig' \"$@\" || exit $?",
-		"[ \"${GIT_BY_ACTIVE:-}\" = \"1\" ] && exit 0",
-		"exec 'git-by' hook run prepare-commit-msg \"$@\"",
-	} {
-		if !strings.Contains(winManaged, want) {
-			t.Errorf("windows managed script missing %q:\n%s", want, winManaged)
-		}
-	}
-
-	linuxManaged := renderManagedHookScript("linux", "/repo/.git/hooks/prepare-commit-msg.git-by-orig", "'git-by'", "prepare-commit-msg")
-	if strings.Contains(linuxManaged, "elif [ -s") {
-		t.Errorf("linux managed script should not contain windows elif fallback:\n%s", linuxManaged)
-	}
-	if !strings.Contains(linuxManaged, "if [ -x '/repo/.git/hooks/prepare-commit-msg.git-by-orig' ]; then") {
-		t.Errorf("linux managed script missing [ -x ... ] guard:\n%s", linuxManaged)
-	}
-
-	winPCM := renderTempPrepareCommitMsg("windows", `C:\repo\.husky\prepare-commit-msg`, nil, true)
+	winPCM := renderTempPrepareCommitMsg("windows", "git", `C:\repo\.husky\prepare-commit-msg`, nil, true)
 	if !strings.Contains(winPCM, "sh 'C:/repo/.husky/prepare-commit-msg' \"$@\" || exit $?") ||
 		!strings.Contains(winPCM, "exec git interpret-trailers --in-place --trim-empty --if-exists replace") {
 		t.Errorf("unexpected windows temp prepare-commit-msg:\n%s", winPCM)
+	}
+
+	winAbsGitPCM := renderTempPrepareCommitMsg("windows", `C:\Program Files\Git\cmd\git.exe`, "", []string{"Assisted-by: cursor"}, false)
+	for _, want := range []string{
+		"'C:/Program Files/Git/cmd/git.exe' interpret-trailers --in-place --trim-empty --if-exists replace",
+		"exec 'C:/Program Files/Git/cmd/git.exe' interpret-trailers --in-place --if-exists replace --trailer 'Assisted-by: cursor' \"$1\"",
+	} {
+		if !strings.Contains(winAbsGitPCM, want) {
+			t.Errorf("windows abs gitBin temp prepare-commit-msg missing %q:\n%s", want, winAbsGitPCM)
+		}
+	}
+
+	linuxAbsGitPCM := renderTempPrepareCommitMsg("linux", "/usr/bin/git", "", []string{"Assisted-by: cursor"}, false)
+	if !strings.Contains(linuxAbsGitPCM, "exec '/usr/bin/git' interpret-trailers --in-place --if-exists replace") {
+		t.Errorf("linux abs gitBin temp prepare-commit-msg missing quoted /usr/bin/git:\n%s", linuxAbsGitPCM)
 	}
 }
 
@@ -1207,24 +1028,10 @@ func TestRepo_LookupEnvInjection(t *testing.T) {
 	}
 }
 
-func TestHookScope_LookupEnvHomeResolution(t *testing.T) {
-	env := setupTestRepo(t)
-	outsideDir := filepath.Join(env.root, "outside")
-	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
-		t.Fatalf("mkdir outsideDir: %v", err)
-	}
-
-	// Verify HOME takes precedence over USERPROFILE via HookScope.LookupEnv.
-	homePreferred := filepath.Join(env.root, "home-preferred")
-	userProfileFallback := filepath.Join(env.root, "userprofile-fallback")
-	if err := os.MkdirAll(homePreferred, 0o755); err != nil {
-		t.Fatalf("mkdir homePreferred: %v", err)
-	}
-	if err := os.MkdirAll(userProfileFallback, 0o755); err != nil {
-		t.Fatalf("mkdir userProfileFallback: %v", err)
-	}
-
-	mustGit(t, outsideDir, "config", "--global", "core.hooksPath", "~/scoped-hooks")
+func TestResolveHomeDir_PriorityAndFallback(t *testing.T) {
+	root := t.TempDir()
+	homePreferred := filepath.Join(root, "home-preferred")
+	userProfileFallback := filepath.Join(root, "userprofile-fallback")
 
 	lookupHomeFirst := func(key string) (string, bool) {
 		switch key {
@@ -1236,16 +1043,9 @@ func TestHookScope_LookupEnvHomeResolution(t *testing.T) {
 			return "", false
 		}
 	}
-	hooksDir, err := InstallHooks(outsideDir, HookScope{Global: true, LookupEnv: lookupHomeFirst})
-	if err != nil {
-		t.Fatalf("InstallHooks(HOME preferred): %v", err)
-	}
-	wantHomeHooks := filepath.Join(homePreferred, "scoped-hooks")
-	if hooksDir != wantHomeHooks {
-		t.Fatalf("InstallHooks(HOME preferred) = %q, want %q", hooksDir, wantHomeHooks)
-	}
-	if _, err := UninstallHooks(outsideDir, HookScope{Global: true, LookupEnv: lookupHomeFirst}); err != nil {
-		t.Fatalf("UninstallHooks(HOME preferred): %v", err)
+	gotHome, err := resolveHomeDir(lookupHomeFirst)
+	if err != nil || gotHome != homePreferred {
+		t.Fatalf("resolveHomeDir(HOME preferred) = (%q, %v), want (%q, nil)", gotHome, err, homePreferred)
 	}
 
 	// Verify resolveHomeDir falls back to USERPROFILE on Windows when HOME is empty.
@@ -1261,5 +1061,356 @@ func TestHookScope_LookupEnvHomeResolution(t *testing.T) {
 	}
 	if runtime.GOOS == "windows" && resolved != userProfileFallback {
 		t.Fatalf("resolveHomeDir(USERPROFILE only) = %q, want %q", resolved, userProfileFallback)
+	}
+}
+
+func TestDiscoverWithGitBin_And_GitBinPropagation(t *testing.T) {
+	env := setupTestRepo(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+
+	repo, err := DiscoverWithGitBin(env.repoDir, realGit)
+	if err != nil {
+		t.Fatalf("DiscoverWithGitBin: %v", err)
+	}
+	if repo.GitBin != realGit {
+		t.Fatalf("repo.GitBin = %q, want %q", repo.GitBin, realGit)
+	}
+
+	writeFile(t, filepath.Join(env.repoDir, "bin.txt"), "hello\n", 0o644)
+	mustGit(t, env.repoDir, "add", "bin.txt")
+	code, err := repo.Commit(CommitRequest{
+		AuthorName:  "Ada Lovelace by cursor",
+		AuthorEmail: "ada@analytical.engine",
+		Trailers: []string{
+			"Assisted-by: cursor",
+			"X-Agent-Harness: cursor",
+		},
+		Args: []string{"-m", "feat: commit using explicit GitBin"},
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Commit with explicit GitBin failed: code=%d err=%v", code, err)
+	}
+
+	// Verify query methods work with explicit GitBin.
+	if name, err := repo.ConfigGet(false, "user.name"); err != nil || name != "Ada Lovelace" {
+		t.Fatalf("ConfigGet with GitBin = (%q, %v)", name, err)
+	}
+	lines, err := repo.BlameFile(BlameOptions{File: "bin.txt"})
+	if err != nil || len(lines) != 1 || !lines[0].Attribution.IsAI {
+		t.Fatalf("BlameFile with GitBin = (%+v, %v)", lines, err)
+	}
+	var logCount int
+	if err := repo.StreamLog(LogQueryOptions{}, func(CommitLogEntry) error {
+		logCount++
+		return nil
+	}); err != nil || logCount != 1 {
+		t.Fatalf("StreamLog with GitBin = (%d, %v)", logCount, err)
+	}
+
+	// Verify bogus GitBin fails instead of silently falling back to bare "git".
+	bogusGit := filepath.Join(env.root, "nonexistent-git-binary")
+	if _, err := DiscoverWithGitBin(env.repoDir, bogusGit); err == nil {
+		t.Fatal("expected DiscoverWithGitBin to fail with bogus GitBin")
+	}
+	badRepo := &Repo{
+		WorkDir:      env.repoDir,
+		TopLevel:     env.repoDir,
+		GitDir:       filepath.Join(env.repoDir, ".git"),
+		GitCommonDir: filepath.Join(env.repoDir, ".git"),
+		GitBin:       bogusGit,
+	}
+	if _, err := badRepo.ConfigGet(false, "user.name"); err == nil {
+		t.Fatal("expected ConfigGet to fail with bogus GitBin")
+	}
+	if _, err := badRepo.Commit(CommitRequest{Args: []string{"--allow-empty", "-m", "fail"}}); err == nil {
+		t.Fatal("expected Commit to fail with bogus GitBin")
+	}
+	if _, err := badRepo.BlameFile(BlameOptions{File: "bin.txt"}); err == nil {
+		t.Fatal("expected BlameFile to fail with bogus GitBin")
+	}
+	if err := badRepo.StreamLog(LogQueryOptions{}, func(CommitLogEntry) error { return nil }); err == nil {
+		t.Fatal("expected StreamLog to fail with bogus GitBin")
+	}
+}
+
+func TestDiscoverTarget_CDDirsGitDirWorkTreeAndEnv(t *testing.T) {
+	env := setupTestRepo(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+
+	// Nested subrepo inside env.root/parent/child/subrepo
+	subRepoDir := filepath.Join(env.root, "parent", "child", "subrepo")
+	if err := os.MkdirAll(subRepoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, subRepoDir, "init")
+	mustGit(t, subRepoDir, "config", "user.name", "Sub User")
+	mustGit(t, subRepoDir, "config", "user.email", "sub@example.com")
+
+	// 1. Repeatable -C in order from env.root
+	rCD, err := DiscoverTarget(env.root, realGit, []string{"parent", "", "child", "subrepo"}, "", "", nil)
+	if err != nil {
+		t.Fatalf("DiscoverTarget(-C chain): %v", err)
+	}
+	if rCD.TopLevel != subRepoDir || rCD.WorkDir != subRepoDir {
+		t.Errorf("DiscoverTarget(-C) TopLevel=%q WorkDir=%q, want %q", rCD.TopLevel, rCD.WorkDir, subRepoDir)
+	}
+
+	// Commit using PrefixArgs containing repeatable -C must run from original cwd without doubling -C!
+	writeFile(t, filepath.Join(subRepoDir, "cd.txt"), "via -C\n", 0o644)
+	mustGit(t, subRepoDir, "add", "cd.txt")
+	code, err := rCD.Commit(CommitRequest{
+		PrefixArgs:  []string{"-C", "parent", "-C", "child", "-C", "subrepo"},
+		AuthorName:  "Sub User by cursor",
+		AuthorEmail: "sub@example.com",
+		Trailers:    []string{"Assisted-by: cursor", "X-Agent-Harness: cursor"},
+		Args:        []string{"-m", "feat: commit via repeatable -C"},
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Commit with -C PrefixArgs failed: code=%d err=%v", code, err)
+	}
+	if got := mustGit(t, subRepoDir, "log", "-1", "--format=%an"); got != "Sub User by cursor" {
+		t.Errorf("subrepo commit author = %q, want Sub User by cursor", got)
+	}
+
+	// 2. --git-dir + --work-tree from an unrelated non-repo cwd
+	outsideDir := filepath.Join(env.root, "outside")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rFlags, err := DiscoverTarget(outsideDir, realGit, nil, filepath.Join(env.repoDir, ".git"), env.repoDir, nil)
+	if err != nil {
+		t.Fatalf("DiscoverTarget(--git-dir/--work-tree): %v", err)
+	}
+	if rFlags.TopLevel != env.repoDir || rFlags.GitDir != filepath.Join(env.repoDir, ".git") {
+		t.Errorf("DiscoverTarget(flags) TopLevel=%q GitDir=%q", rFlags.TopLevel, rFlags.GitDir)
+	}
+	if name, err := rFlags.ConfigGet(false, "user.name"); err != nil || name != "Ada Lovelace" {
+		t.Errorf("rFlags.ConfigGet(user.name) = (%q, %v), want Ada Lovelace", name, err)
+	}
+	sessPath, err := rFlags.SessionPath()
+	if err != nil || sessPath != filepath.Join(env.repoDir, ".git", "by-session.json") {
+		t.Errorf("rFlags.SessionPath() = (%q, %v)", sessPath, err)
+	}
+
+	// 3. GIT_DIR / GIT_WORK_TREE via lookup from outsideDir
+	envLookup := func(k string) (string, bool) {
+		switch k {
+		case "GIT_DIR":
+			return filepath.Join(env.repoDir, ".git"), true
+		case "GIT_WORK_TREE":
+			return env.repoDir, true
+		default:
+			return os.LookupEnv(k)
+		}
+	}
+	rEnv, err := DiscoverTarget(outsideDir, realGit, nil, "", "", envLookup)
+	if err != nil {
+		t.Fatalf("DiscoverTarget(GIT_DIR/GIT_WORK_TREE): %v", err)
+	}
+	if rEnv.TopLevel != env.repoDir || rEnv.GitDir != filepath.Join(env.repoDir, ".git") {
+		t.Errorf("DiscoverTarget(env) TopLevel=%q GitDir=%q", rEnv.TopLevel, rEnv.GitDir)
+	}
+}
+
+func TestCommit_PrefixArgsHooksPathOverrideAndLocalePreservation(t *testing.T) {
+	env := setupTestRepo(t)
+	repo, err := Discover(env.repoDir)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+
+	// Unit tests for extractHooksPathOverride
+	overrideLookup := func(k string) (string, bool) {
+		if k == "MY_HOOKS_DIR" {
+			return "/from/config-env", true
+		}
+		return "", false
+	}
+	if val, ok := extractHooksPathOverride([]string{"-C", "-c", "-c", "CORE.HOOKSPATH=/first", "-ccore.hooksPath=/second"}, overrideLookup); !ok || val != "/second" {
+		t.Errorf("extractHooksPathOverride(-c) = (%q, %v), want (/second, true)", val, ok)
+	}
+	if val, ok := extractHooksPathOverride([]string{"--config-env=core.hooksPath=MY_HOOKS_DIR"}, overrideLookup); !ok || val != "/from/config-env" {
+		t.Errorf("extractHooksPathOverride(--config-env=) = (%q, %v), want (/from/config-env, true)", val, ok)
+	}
+	if val, ok := extractHooksPathOverride([]string{"--config-env", "core.hooksPath=MY_HOOKS_DIR"}, overrideLookup); !ok || val != "/from/config-env" {
+		t.Errorf("extractHooksPathOverride(--config-env space) = (%q, %v), want (/from/config-env, true)", val, ok)
+	}
+	if val, ok := extractHooksPathOverride([]string{"-c", "commit.gpgsign=false"}, overrideLookup); ok {
+		t.Errorf("extractHooksPathOverride(unrelated) = (%q, true), want false", val)
+	}
+
+	// Set repo config core.hooksPath to .husky (which would fail if invoked).
+	huskyDir := filepath.Join(env.repoDir, ".husky")
+	writeFile(t, filepath.Join(huskyDir, "pre-commit"), "#!/bin/sh\necho 'wrong husky dir' >&2\nexit 99\n", 0o755)
+	mustGit(t, env.repoDir, "config", "core.hooksPath", ".husky")
+
+	// Create override hooks dir with pre-commit recording env (LC_ALL, LANG, GIT_TERMINAL_PROMPT)
+	// and prepare-commit-msg adding a prefix.
+	overrideHooksDir := filepath.Join(env.repoDir, ".override-hooks")
+	envRecordFile := filepath.Join(env.root, "hook_env.txt")
+	writeFile(t, filepath.Join(overrideHooksDir, "pre-commit"),
+		"#!/bin/sh\nprintf 'LC_ALL=%s\\nLANG=%s\\nGIT_TERMINAL_PROMPT=%s\\n' \"$LC_ALL\" \"$LANG\" \"$GIT_TERMINAL_PROMPT\" > '"+hookExecPath(runtime.GOOS, envRecordFile)+"'\nexit 0\n",
+		0o755,
+	)
+	writeFile(t, filepath.Join(overrideHooksDir, "prepare-commit-msg"),
+		"#!/bin/sh\ntmp=\"$1.tmp\"\nprintf '[OVR] ' > \"$tmp\"\ncat \"$1\" >> \"$tmp\"\nmv \"$tmp\" \"$1\"\n",
+		0o755,
+	)
+
+	// Verify gitQueryEnv pins LC_ALL=C and GIT_TERMINAL_PROMPT=0 while gitCommitEnv preserves user locale/prompt.
+	t.Setenv("LC_ALL", "zh_CN.UTF-8")
+	t.Setenv("LANG", "zh_CN.UTF-8")
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+
+	qEnv := gitQueryEnv(nil)
+	if !envHas(qEnv, "LC_ALL", "C") || !envHas(qEnv, "GIT_TERMINAL_PROMPT", "0") {
+		t.Errorf("gitQueryEnv did not pin LC_ALL=C and GIT_TERMINAL_PROMPT=0")
+	}
+	cEnv := gitCommitEnv(nil)
+	if !envHas(cEnv, "LC_ALL", "zh_CN.UTF-8") || !envHas(cEnv, "LANG", "zh_CN.UTF-8") || !envHas(cEnv, "GIT_TERMINAL_PROMPT", "1") {
+		t.Errorf("gitCommitEnv did not preserve user LC_ALL/LANG/GIT_TERMINAL_PROMPT")
+	}
+
+	// End-to-end Commit with PrefixArgs overriding core.hooksPath via -c
+	writeFile(t, filepath.Join(env.repoDir, "ovr.txt"), "override\n", 0o644)
+	mustGit(t, env.repoDir, "add", "ovr.txt")
+	var stderr bytes.Buffer
+	code, err := repo.Commit(CommitRequest{
+		PrefixArgs:  []string{"-c", "commit.gpgsign=false", "-c", "core.hooksPath=.override-hooks"},
+		AuthorName:  "Ada Lovelace by cursor",
+		AuthorEmail: "ada@analytical.engine",
+		Trailers:    []string{"Assisted-by: cursor", "X-Agent-Harness: cursor"},
+		Args:        []string{"-m", "feat: 中文提交信息"},
+		Stderr:      &stderr,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Commit with PrefixArgs hooksPath override failed: code=%d err=%v stderr=%s", code, err, stderr.String())
+	}
+
+	hookEnvData, err := os.ReadFile(envRecordFile)
+	if err != nil {
+		t.Fatalf("read hook_env.txt: %v", err)
+	}
+	hookEnvStr := string(hookEnvData)
+	for _, want := range []string{"LC_ALL=zh_CN.UTF-8", "LANG=zh_CN.UTF-8", "GIT_TERMINAL_PROMPT=1"} {
+		if !strings.Contains(hookEnvStr, want) {
+			t.Errorf("pre-commit hook env missing %q, got:\n%s", want, hookEnvStr)
+		}
+	}
+
+	body := mustGit(t, env.repoDir, "log", "-1", "--format=%B")
+	if !strings.HasPrefix(body, "[OVR] feat: 中文提交信息") {
+		t.Errorf("expected [OVR] prefix and UTF-8 subject, got:\n%s", body)
+	}
+	if !strings.Contains(body, "Assisted-by: cursor\nX-Agent-Harness: cursor") {
+		t.Errorf("expected trailers in body, got:\n%s", body)
+	}
+}
+
+func envHas(env []string, key, wantVal string) bool {
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := entry[:eq]
+		match := k == key
+		if runtime.GOOS == "windows" {
+			match = strings.EqualFold(k, key)
+		}
+		if match {
+			return entry[eq+1:] == wantVal
+		}
+	}
+	return false
+}
+
+func TestHasMergeHead_And_HeadAttribution(t *testing.T) {
+	env := setupTestRepo(t)
+	repo, err := Discover(env.repoDir)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+
+	// Unborn repo
+	if repo.HasMergeHead() {
+		t.Fatal("expected HasMergeHead=false on unborn repo")
+	}
+	if _, _, ok := repo.HeadAttribution(); ok {
+		t.Fatal("expected HeadAttribution ok=false on unborn repo")
+	}
+
+	// 1. Human commit
+	writeFile(t, filepath.Join(env.repoDir, "shared.txt"), "base\n", 0o644)
+	mustGit(t, env.repoDir, "add", "shared.txt")
+	mustGit(t, env.repoDir, "commit", "-m", "chore: base commit")
+
+	attr1, ident1, ok1 := repo.HeadAttribution()
+	if !ok1 || attr1.IsAI || ident1.Name != "Ada Lovelace" || ident1.Email != "ada@analytical.engine" {
+		t.Fatalf("human HeadAttribution = (%+v, %+v, %v)", attr1, ident1, ok1)
+	}
+
+	// 2. Harness-only AI commit
+	writeFile(t, filepath.Join(env.repoDir, "shared.txt"), "main change\n", 0o644)
+	mustGit(t, env.repoDir, "add", "shared.txt")
+	code, err := repo.Commit(CommitRequest{
+		AuthorName:  "Ada Lovelace by cursor",
+		AuthorEmail: "ada@analytical.engine",
+		Trailers: []string{
+			"Assisted-by: cursor [go-test]",
+			"X-Agent-Harness: cursor",
+		},
+		Args: []string{"-m", "feat: harness-only commit"},
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("harness-only commit failed: code=%d err=%v", code, err)
+	}
+
+	attr2, ident2, ok2 := repo.HeadAttribution()
+	if !ok2 || !attr2.IsAI || attr2.PrimaryModel != "" || attr2.Metadata.Harness != "cursor" || len(attr2.Metadata.Implementers) != 0 {
+		t.Fatalf("harness-only HeadAttribution = (%+v, %+v, %v)", attr2, ident2, ok2)
+	}
+	if ident2.Name != "Ada Lovelace by cursor" || ident2.Email != "ada@analytical.engine" {
+		t.Errorf("ident2 = %+v", ident2)
+	}
+
+	// 3. Create a real merge conflict to test MERGE_HEAD detection and worktree isolation.
+	defaultBranch := mustGit(t, env.repoDir, "rev-parse", "--abbrev-ref", "HEAD")
+	mustGit(t, env.repoDir, "checkout", "-b", "conflict-branch", "HEAD~1")
+	writeFile(t, filepath.Join(env.repoDir, "shared.txt"), "branch change\n", 0o644)
+	mustGit(t, env.repoDir, "add", "shared.txt")
+	mustGit(t, env.repoDir, "commit", "-m", "feat: conflicting branch commit")
+
+	// Create a linked worktree before triggering merge conflict in main worktree.
+	wtDir := filepath.Join(env.root, "wt-clean")
+	mustGit(t, env.repoDir, "worktree", "add", wtDir, "-b", "clean-wt", "HEAD~1")
+	wtRepo, err := Discover(wtDir)
+	if err != nil {
+		t.Fatalf("Discover(wtDir): %v", err)
+	}
+
+	mustGit(t, env.repoDir, "checkout", defaultBranch)
+	mergeCmd := exec.Command("git", "merge", "conflict-branch")
+	mergeCmd.Dir = env.repoDir
+	if err := mergeCmd.Run(); err == nil {
+		t.Fatal("expected git merge to fail with conflict")
+	}
+
+	if !repo.HasMergeHead() {
+		t.Fatal("expected HasMergeHead=true during merge conflict")
+	}
+	if wtRepo.HasMergeHead() {
+		t.Fatal("expected linked worktree HasMergeHead=false while main worktree has conflict")
+	}
+
+	mustGit(t, env.repoDir, "merge", "--abort")
+	if repo.HasMergeHead() {
+		t.Fatal("expected HasMergeHead=false after git merge --abort")
 	}
 }

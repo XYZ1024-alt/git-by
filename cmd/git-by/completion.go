@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-
-	"github.com/XYZ1024-alt/git-by/internal/setup"
 )
 
 func (a *App) cmdCompletion(args []string) int {
@@ -31,17 +29,16 @@ func (a *App) cmdCompletion(args []string) int {
 	}
 
 	shell := strings.ToLower(strings.TrimSpace(pos[0]))
-	agents := setup.SupportedAgentIDs()
 
 	switch shell {
 	case "bash":
-		fmt.Fprint(a.stdout, renderBashCompletion(agents))
+		fmt.Fprint(a.stdout, renderBashCompletion())
 	case "zsh":
-		fmt.Fprint(a.stdout, renderZshCompletion(agents))
+		fmt.Fprint(a.stdout, renderZshCompletion())
 	case "fish":
-		fmt.Fprint(a.stdout, renderFishCompletion(agents))
+		fmt.Fprint(a.stdout, renderFishCompletion())
 	case "powershell", "pwsh":
-		fmt.Fprint(a.stdout, renderPowerShellCompletion(agents))
+		fmt.Fprint(a.stdout, renderPowerShellCompletion())
 	default:
 		fmt.Fprintf(a.stderr, "git-by completion: unsupported shell %q (expected bash, zsh, fish, or powershell)\n", pos[0])
 		return 1
@@ -50,19 +47,17 @@ func (a *App) cmdCompletion(args []string) int {
 }
 
 const (
-	completionSubcommands = "set unset status clear commit blame log check doctor stats setup hook harness-hook completion init-skill prompt version help"
+	completionSubcommands = "set unset status clear commit blame log check doctor stats setup completion version help"
 	completionRoles       = "orchestrator orch planner plan implementer impl code reviewer rev committer commit"
 	completionUnsetTarget = "orchestrator orch planner plan implementer impl code reviewer rev committer commit harness tools tool"
 	completionThemes      = "auto dark light"
 	completionStatsFormat = "terminal json md"
 	completionTrendGran   = "week month"
 	completionBadgeStyle  = "card shields"
-	completionHookHarness = "claude cursor gemini windsurf codex opencode pi generic"
 	completionShells      = "bash zsh fish powershell"
 )
 
-func renderBashCompletion(agents []string) string {
-	agentList := strings.Join(agents, " ")
+func renderBashCompletion() string {
 	return fmt.Sprintf(`# bash completion for git-by / git by
 _git_by() {
     local cur prev subcmd
@@ -109,7 +104,7 @@ _git_by() {
         status)
             COMPREPLY=($(compgen -W "--no-color -h --help" -- "${cur}"))
             ;;
-        clear|init-skill|prompt|version)
+        clear|version)
             COMPREPLY=($(compgen -W "-h --help" -- "${cur}"))
             ;;
         commit)
@@ -159,28 +154,8 @@ _git_by() {
             fi
             ;;
         setup)
-            case "${prev}" in
-                --agent)
-                    COMPREPLY=($(compgen -W "%s" -- "${cur}"))
-                    return 0
-                    ;;
-            esac
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=($(compgen -W "--global --project --agent --with-hooks --native-hooks -y --yes --uninstall --remove --dry-run --no-color -h --help" -- "${cur}"))
-            fi
-            ;;
-        hook)
-            if [[ "${cur}" == -* ]]; then
-                COMPREPLY=($(compgen -W "--global --bin -h --help" -- "${cur}"))
-            elif [ "${COMP_CWORD}" -eq "$((sub_idx + 1))" ]; then
-                COMPREPLY=($(compgen -W "install uninstall -h --help" -- "${cur}"))
-            fi
-            ;;
-        harness-hook)
-            if [[ "${cur}" == -* ]]; then
-                COMPREPLY=($(compgen -W "-h --help" -- "${cur}"))
-            elif [ "${COMP_CWORD}" -eq "$((sub_idx + 1))" ]; then
-                COMPREPLY=($(compgen -W "%s" -- "${cur}"))
+                COMPREPLY=($(compgen -W "--no-path --system --uninstall --remove --dry-run --no-color -h --help" -- "${cur}"))
             fi
             ;;
         completion)
@@ -198,44 +173,37 @@ _git_by() {
 }
 
 complete -o default -F _git_by git-by
-`, completionSubcommands, completionRoles, completionUnsetTarget, completionThemes, completionStatsFormat, completionTrendGran, completionBadgeStyle, agentList, completionHookHarness, completionShells, completionSubcommands)
+`, completionSubcommands, completionRoles, completionUnsetTarget, completionThemes, completionStatsFormat, completionTrendGran, completionBadgeStyle, completionShells, completionSubcommands)
 }
 
-func renderZshCompletion(agents []string) string {
-	agentList := strings.Join(agents, " ")
+func renderZshCompletion() string {
 	return fmt.Sprintf(`#compdef git-by
 
 _git-by() {
-    local -a subcommands roles unset_targets agents shells themes stats_formats trend_grans badge_styles harnesses
+    local -a subcommands roles unset_targets shells themes stats_formats trend_grans badge_styles
     subcommands=(
         'set:Stage AI model provenance for the current worktree'
         'unset:Remove a staged role, harness, or tool from session'
-        'status:Preview staged roles, Git identity, and Trailers'
+        'status:Preview staged session, passive probe, Git identity, and Trailers'
         'clear:Clear staged AI provenance for the current worktree'
         'commit:Commit with AI Author & Trailers'
         'blame:Annotate file lines with human vs AI ownership'
         'log:Filter commit history by AI provenance'
         'check:Validate commit provenance compliance'
-        'doctor:Diagnose git-by PATH, hooks, rules, and session health'
+        'doctor:Diagnose PATH shim, real git, passive probe, and session health'
         'stats:Analyze Human vs AI provenance and generate SVG badges'
-        'setup:Configure AI coding agent provenance rules'
-        'hook:Manage prepare-commit-msg and post-commit hooks'
-        'harness-hook:Deterministic runtime pre-commit hook for AI harnesses'
+        'setup:Install or remove the PATH git shim'
         'completion:Generate shell completion script'
-        'init-skill:Output Markdown rules for AI coding agents'
-        'prompt:Alias for init-skill'
         'version:Print git-by version'
         'help:Show help for any command'
     )
     roles=(%s)
     unset_targets=(%s)
-    agents=(%s)
     shells=(%s)
     themes=(%s)
     stats_formats=(%s)
     trend_grans=(%s)
     badge_styles=(%s)
-    harnesses=(%s)
 
     if (( CURRENT == 2 )); then
         _describe -t subcommands 'git-by command' subcommands
@@ -262,7 +230,7 @@ _git-by() {
         status)
             _arguments '--no-color[Disable ANSI colors]' '(-h --help)'{-h,--help}'[Show help]'
             ;;
-        clear|init-skill|prompt|version)
+        clear|version)
             _arguments '(-h --help)'{-h,--help}'[Show help]'
             ;;
         commit)
@@ -371,26 +339,11 @@ _git-by() {
             ;;
         setup)
             _arguments \
-                '--global[Configure global agent rules]' \
-                '--project[Configure project agent rules]' \
-                '*--agent[Target agent ID]:agent:('"${(j: :)agents}"')' \
-                '(--with-hooks --native-hooks)'{--with-hooks,--native-hooks}'[Install/remove deterministic native harness hooks and extensions]' \
-                '(-y --yes)'{-y,--yes}'[Skip interactive picker]' \
-                '(--uninstall --remove)'{--uninstall,--remove}'[Remove managed rules]' \
+                '--no-path[Install or remove only the shim binary]' \
+                '--system[Windows only: update Machine PATH (Administrator)]' \
+                '(--uninstall --remove)'{--uninstall,--remove}'[Remove shim and shell profile blocks]' \
                 '--dry-run[Preview changes]' \
                 '--no-color[Disable ANSI colors]' \
-                '(-h --help)'{-h,--help}'[Show help]'
-            ;;
-        hook)
-            _arguments \
-                '1:action:(install uninstall)' \
-                '--global[Configure global hooks]' \
-                '--bin[Binary path]:bin:_files' \
-                '(-h --help)'{-h,--help}'[Show help]'
-            ;;
-        harness-hook)
-            _arguments \
-                '1:harness:('"${(j: :)harnesses}"')' \
                 '(-h --help)'{-h,--help}'[Show help]'
             ;;
         completion)
@@ -409,30 +362,26 @@ if [ "$funcstack[1]" = "_git-by" ]; then
 else
     compdef _git-by git-by
 fi
-`, completionRoles, completionUnsetTarget, agentList, completionShells, completionThemes, completionStatsFormat, completionTrendGran, completionBadgeStyle, completionHookHarness)
+`, completionRoles, completionUnsetTarget, completionShells, completionThemes, completionStatsFormat, completionTrendGran, completionBadgeStyle)
 }
 
-func renderFishCompletion(agents []string) string {
+func renderFishCompletion() string {
 	var sb strings.Builder
 	sb.WriteString("# fish completion for git-by / git by\n")
 
 	subDescs := [][2]string{
 		{"set", "Stage AI model provenance for the current worktree"},
 		{"unset", "Remove a staged role, harness, or tool from session"},
-		{"status", "Preview staged roles, Git identity, and Trailers"},
+		{"status", "Preview staged session, passive probe, Git identity, and Trailers"},
 		{"clear", "Clear staged AI provenance for the current worktree"},
 		{"commit", "Commit with AI Author & Trailers"},
 		{"blame", "Annotate file lines with human vs AI ownership"},
 		{"log", "Filter commit history by AI provenance"},
 		{"check", "Validate commit provenance compliance"},
-		{"doctor", "Diagnose git-by PATH, hooks, rules, and session health"},
+		{"doctor", "Diagnose PATH shim, real git, passive probe, and session health"},
 		{"stats", "Analyze Human vs AI provenance and generate SVG badges"},
-		{"setup", "Configure AI coding agent provenance rules"},
-		{"hook", "Manage prepare-commit-msg and post-commit hooks"},
-		{"harness-hook", "Deterministic runtime pre-commit hook for AI harnesses"},
+		{"setup", "Install or remove the PATH git shim"},
 		{"completion", "Generate shell completion script"},
-		{"init-skill", "Output Markdown rules for AI coding agents"},
-		{"prompt", "Alias for init-skill"},
 		{"version", "Print git-by version"},
 		{"help", "Show help for any command"},
 	}
@@ -478,10 +427,10 @@ func renderFishCompletion(agents []string) string {
 	writeFlag("unset", "tool", "", "Remove specific tool", "-r")
 	writeFlag("unset", "help", "h", "Show help", "")
 
-	// status, clear, init-skill, prompt, version
+	// status, clear, version
 	writeFlag("status", "no-color", "", "Disable ANSI colors", "")
 	writeFlag("status", "help", "h", "Show help", "")
-	for _, s := range []string{"clear", "init-skill", "prompt", "version"} {
+	for _, s := range []string{"clear", "version"} {
 		writeFlag(s, "help", "h", "Show help", "")
 	}
 
@@ -568,27 +517,13 @@ func renderFishCompletion(agents []string) string {
 	writeFlag("stats", "help", "h", "Show help", "")
 
 	// setup
-	writeFlag("setup", "global", "", "Configure global agent rules", "")
-	writeFlag("setup", "project", "", "Configure project agent rules", "")
-	writeFlag("setup", "agent", "", "Target agent ID", "-r -a '"+strings.Join(agents, " ")+"'")
-	writeFlag("setup", "with-hooks", "", "Install/remove deterministic native harness hooks", "")
-	writeFlag("setup", "native-hooks", "", "Alias for --with-hooks", "")
-	writeFlag("setup", "yes", "y", "Skip interactive picker", "")
-	writeFlag("setup", "uninstall", "", "Remove managed rules", "")
+	writeFlag("setup", "no-path", "", "Install or remove only the shim binary", "")
+	writeFlag("setup", "system", "", "Windows only: update Machine PATH (Administrator)", "")
+	writeFlag("setup", "uninstall", "", "Remove shim and shell profile blocks", "")
 	writeFlag("setup", "remove", "", "Alias for --uninstall", "")
 	writeFlag("setup", "dry-run", "", "Preview changes", "")
 	writeFlag("setup", "no-color", "", "Disable ANSI colors", "")
 	writeFlag("setup", "help", "h", "Show help", "")
-
-	// hook
-	writeSubArg("hook", "-a 'install uninstall' -d 'Hook action'")
-	writeFlag("hook", "global", "", "Configure global hooks", "")
-	writeFlag("hook", "bin", "", "Binary command path", "-r")
-	writeFlag("hook", "help", "h", "Show help", "")
-
-	// harness-hook
-	writeSubArg("harness-hook", fmt.Sprintf("-a '%s' -d 'Harness name'", completionHookHarness))
-	writeFlag("harness-hook", "help", "h", "Show help", "")
 
 	// completion
 	writeSubArg("completion", fmt.Sprintf("-a '%s' -d 'Target shell'", completionShells))
@@ -599,7 +534,7 @@ func renderFishCompletion(agents []string) string {
 	return sb.String()
 }
 
-func renderPowerShellCompletion(agents []string) string {
+func renderPowerShellCompletion() string {
 	quoted := func(items []string) string {
 		parts := make([]string, len(items))
 		for i, item := range items {
@@ -616,7 +551,6 @@ func renderPowerShellCompletion(agents []string) string {
 	statsFormats := strings.Fields(completionStatsFormat)
 	trendGrans := strings.Fields(completionTrendGran)
 	badgeStyles := strings.Fields(completionBadgeStyle)
-	hookHarnesses := strings.Fields(completionHookHarness)
 
 	return fmt.Sprintf(`# PowerShell completion for git-by / git by
 Register-ArgumentCompleter -Native -CommandName @('git-by', 'git') -ScriptBlock {
@@ -636,13 +570,11 @@ Register-ArgumentCompleter -Native -CommandName @('git-by', 'git') -ScriptBlock 
     $subcommands = @(%s)
     $roles = @(%s)
     $unsetTargets = @(%s)
-    $agents = @(%s)
     $shells = @(%s)
     $themes = @(%s)
     $statsFormats = @(%s)
     $trendGrans = @(%s)
     $badgeStyles = @(%s)
-    $hookHarnesses = @(%s)
 
     $trailingSpace = $commandAst.Extent.Text.Length -lt $cursorPosition
     $argCount = $tokens.Count - $offset
@@ -684,7 +616,7 @@ Register-ArgumentCompleter -Native -CommandName @('git-by', 'git') -ScriptBlock 
         'status' {
             $candidates = @('--no-color', '-h', '--help')
         }
-        { $_ -in @('clear', 'init-skill', 'prompt', 'version') } {
+        { $_ -in @('clear', 'version') } {
             $candidates = @('-h', '--help')
         }
         'commit' {
@@ -714,25 +646,7 @@ Register-ArgumentCompleter -Native -CommandName @('git-by', 'git') -ScriptBlock 
             }
         }
         'setup' {
-            if ($prev -eq '--agent') {
-                $candidates = $agents
-            } else {
-                $candidates = @('--global', '--project', '--agent', '--with-hooks', '--native-hooks', '-y', '--yes', '--uninstall', '--remove', '--dry-run', '--no-color', '-h', '--help')
-            }
-        }
-        'hook' {
-            if ($wordToComplete.StartsWith('-')) {
-                $candidates = @('--global', '--bin', '-h', '--help')
-            } else {
-                $candidates = @('install', 'uninstall', '--global', '--bin', '-h', '--help')
-            }
-        }
-        'harness-hook' {
-            if ($wordToComplete.StartsWith('-')) {
-                $candidates = @('-h', '--help')
-            } else {
-                $candidates = $hookHarnesses
-            }
+            $candidates = @('--no-path', '--system', '--uninstall', '--remove', '--dry-run', '--no-color', '-h', '--help')
         }
         'completion' {
             if ($wordToComplete.StartsWith('-')) {
@@ -750,7 +664,7 @@ Register-ArgumentCompleter -Native -CommandName @('git-by', 'git') -ScriptBlock 
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
     }
 }
-`, quoted(subcommands), quoted(roles), quoted(unsetTargets), quoted(agents), quoted(shells), quoted(themes), quoted(statsFormats), quoted(trendGrans), quoted(badgeStyles), quoted(hookHarnesses))
+`, quoted(subcommands), quoted(roles), quoted(unsetTargets), quoted(shells), quoted(themes), quoted(statsFormats), quoted(trendGrans), quoted(badgeStyles))
 }
 
 func (a *App) printCompletionHelp(w io.Writer) {

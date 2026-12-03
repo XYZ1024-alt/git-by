@@ -15,12 +15,6 @@ import (
 
 // --- Shared W4 E2E Helpers (prefixed w4 to avoid collisions across package e2e) ---
 
-var (
-	w4VersionMarkerRe = regexp.MustCompile(`(?i)<!--\s*git-by:(?:version|v|start[^>]*\b(?:v|version)\s*[=:]?\s*v?)\s*v?\d+`)
-	w4StartMarkerRe   = regexp.MustCompile(`<!--\s*git-by:start\b[^>]*-->`)
-	w4EndMarkerRe     = regexp.MustCompile(`<!--\s*git-by:end\b[^>]*-->`)
-)
-
 func w4HasFlag(helpText, flag string) bool {
 	re := regexp.MustCompile(`(^|[\s,\[|(/])` + regexp.QuoteMeta(flag) + `([\s=,\]|)/:]|$)`)
 	return re.MatchString(helpText)
@@ -47,118 +41,6 @@ func w4HasHeader(show, key, val string) bool {
 	return strings.Contains(show, key+":     "+val) ||
 		strings.Contains(show, key+": "+val) ||
 		regexp.MustCompile(`(?m)^`+regexp.QuoteMeta(key)+`:\s+`+regexp.QuoteMeta(val)+`$`).MatchString(NormalizeNewlines(show))
-}
-
-func w4ExtractHookCommands(t *testing.T, data []byte) []string {
-	t.Helper()
-	var parsed any
-	AssertValidJSON(t, data, &parsed)
-	return collectHookCommands(parsed)
-}
-
-func w4PickGitByHookCommand(t *testing.T, cmds []string, configDesc string) string {
-	t.Helper()
-	for _, c := range cmds {
-		lower := strings.ToLower(c)
-		if strings.Contains(lower, "git-by") || strings.Contains(lower, "git by") {
-			return c
-		}
-	}
-	t.Fatalf("%s: no git-by hook command found in extracted commands %v", configDesc, cmds)
-	return ""
-}
-
-func w4SplitShellWords(cmdLine string) []string {
-	var args []string
-	var cur strings.Builder
-	var quote rune
-	escaped := false
-
-	for _, r := range cmdLine {
-		if runtime.GOOS != "windows" {
-			if escaped {
-				cur.WriteRune(r)
-				escaped = false
-				continue
-			}
-			if r == '\\' && quote != '\'' {
-				escaped = true
-				continue
-			}
-		}
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-			} else {
-				cur.WriteRune(r)
-			}
-			continue
-		}
-		switch r {
-		case '\'', '"':
-			quote = r
-		case ' ', '\t', '\r', '\n':
-			if cur.Len() > 0 {
-				args = append(args, cur.String())
-				cur.Reset()
-			}
-		default:
-			cur.WriteRune(r)
-		}
-	}
-	if cur.Len() > 0 {
-		args = append(args, cur.String())
-	}
-	return args
-}
-
-func w4RunExtractedHook(t *testing.T, repo *TestRepo, extraEnv map[string]string, stdin string, cmdLine string) CmdResult {
-	t.Helper()
-	parts := w4SplitShellWords(cmdLine)
-	if len(parts) == 0 {
-		t.Fatalf("empty hook command line")
-	}
-
-	exeBase := strings.ToLower(filepath.Base(parts[0]))
-	if (exeBase == "git" || exeBase == "git.exe") && len(parts) >= 2 && parts[1] == "by" {
-		return repo.GitByEnv(extraEnv, stdin, parts[2:]...)
-	}
-	if exeBase == "git-by" || exeBase == "git-by.exe" {
-		return repo.Env.RunBinary(repo.Dir, extraEnv, stdin, parts[1:]...)
-	}
-
-	// Fallback: run via sh if available (Git Bash on Windows or /bin/sh on POSIX).
-	shExe := "sh"
-	if runtime.GOOS == "windows" {
-		candidates := []string{
-			filepath.Join(filepath.Dir(gitDirPath), "bin", "sh.exe"),
-			filepath.Join(filepath.Dir(gitDirPath), "usr", "bin", "sh.exe"),
-		}
-		for _, c := range candidates {
-			if _, err := os.Stat(c); err == nil {
-				shExe = c
-				break
-			}
-		}
-	}
-	cmd := exec.Command(shExe, "-c", cmdLine)
-	cmd.Dir = repo.Dir
-	cmd.Env = repo.Env.buildEnv(extraEnv)
-	cmd.Stdin = strings.NewReader(stdin)
-	out, err := cmd.CombinedOutput()
-	exitCode := 0
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	return CmdResult{
-		ExitCode: exitCode,
-		Stdout:   string(out),
-		Err:      err,
-	}
 }
 
 func w4WriteExecScript(t *testing.T, path string, content string) {
@@ -669,172 +551,94 @@ func TestTier3_T3_04_CommitCheckAndLog(t *testing.T) {
 	}
 }
 
-func TestTier3_T3_05_HookNativeCommitCheckDoctor(t *testing.T) {
+func TestTier3_T3_05_ShimNativeCommitCheckDoctor(t *testing.T) {
 	env := NewTestEnv(t)
-	repo := env.InitRepo("t3-05")
-	repo.CommitHuman(t, "README.md", "# Hook test\n", "chore: init")
+	shimDir, _ := env.InstallShim(t)
+	shimEnv := env.WithShimFirstPATH(shimDir)
+	repo := shimEnv.InitRepo("t3-05")
+	repo.CommitHuman(t, "README.md", "# Shim test\n", "chore: init")
 
-	repo.MustGitBy(t, "hook", "install")
 	repo.MustGitBy(t, "set", "impl", "openai/gpt-6-astra", "--harness", "pi@1.0.0", "--tool", "go-test")
 
 	repo.WriteFile(t, "svc.go", "package svc\n")
 	repo.MustGit(t, "add", "svc.go")
-	// Plain git commit triggers prepare-commit-msg and post-commit hooks.
-	repo.MustGit(t, "commit", "-m", "feat: committed via plain git commit")
+	// Plain git commit goes through PATH shim, injecting author & trailers and clearing session.
+	repo.MustGit(t, "commit", "-m", "feat: committed via PATH shim")
 
 	if _, exists := repo.ReadSession(t); exists {
-		t.Errorf("expected post-commit hook to clear by-session.json")
+		t.Errorf("expected PATH shim to clear by-session.json on commit")
 	}
 
 	show := repo.CommitShow(t, "HEAD")
 	for _, want := range []string{
+		"Alice Lovelace by gpt-6-astra",
 		"Assisted-by: pi:gpt-6-astra [go-test]",
 		"X-Agent-Implementer: openai/gpt-6-astra",
 		"X-Agent-Harness: pi@1.0.0",
 	} {
 		if !strings.Contains(show, want) {
-			t.Errorf("hook-injected commit missing %q:\n%s", want, show)
+			t.Errorf("shim-injected commit missing %q:\n%s", want, show)
 		}
 	}
 
 	repo.MustGitBy(t, "check", "HEAD~1..HEAD")
 
-	doc := repo.MustGitBy(t, "doctor", "--no-color")
+	doc := repo.MustGitBy(t, "doctor", "--strict", "--no-color")
 	if HasANSI(doc) {
 		t.Errorf("doctor --no-color emitted ANSI escapes")
 	}
 	lowerDoc := strings.ToLower(doc)
-	for _, kw := range []string{"path", "hook", "session"} {
+	for _, kw := range []string{"path", "shim", "real git", "probe", "session"} {
 		if !strings.Contains(lowerDoc, kw) {
 			t.Errorf("doctor output missing %q diagnostic section:\n%s", kw, doc)
 		}
 	}
 }
 
-func TestTier3_T3_06_SetupNativeHooksDoctorDriftUpgrade(t *testing.T) {
+func TestTier3_T3_06_SetupShimDoctorDriftRepair(t *testing.T) {
 	env := NewTestEnv(t)
-	repo := env.InitRepo("t3-06")
+	shimDir, _ := env.InstallShim(t)
+	shimEnv := env.WithShimFirstPATH(shimDir)
+	repo := shimEnv.InitRepo("t3-06")
 	repo.CommitHuman(t, "README.md", "# T3-06\n", "chore: init")
 
-	hookFlag := discoverSetupHooksFlag(t, env)
-	repo.MustGitBy(t, "setup", "--project", "--agent", "claude", hookFlag, "--yes")
-
-	claudeMD := repo.ReadFile(t, "CLAUDE.md")
-	if !w4StartMarkerRe.MatchString(claudeMD) || !w4EndMarkerRe.MatchString(claudeMD) || !w4VersionMarkerRe.MatchString(claudeMD) {
-		t.Fatalf("CLAUDE.md missing versioned managed block:\n%s", claudeMD)
-	}
-	settingsBytes := []byte(repo.ReadFile(t, ".claude/settings.json"))
-	cmds := w4ExtractHookCommands(t, settingsBytes)
-	_ = w4PickGitByHookCommand(t, cmds, ".claude/settings.json")
-
-	sanitizeDoctorOut := func(raw string) string {
-		cleaned := raw
-		for _, p := range []string{env.Root, filepath.ToSlash(env.Root)} {
-			if p == "" {
-				continue
-			}
-			re := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(p))
-			cleaned = re.ReplaceAllString(cleaned, "<TEMP_ROOT>")
-		}
-		return cleaned
-	}
-	findClaudeRuleLine := func(out string) string {
-		for _, line := range strings.Split(NormalizeNewlines(out), "\n") {
-			if strings.Contains(line, "CLAUDE.md") {
-				return line
-			}
-		}
-		return ""
-	}
-	driftWordRe := regexp.MustCompile(`(?i)\b(?:drift(?:ed|ing)?|outdated)\b`)
-
-	docClean := repo.MustGitBy(t, "doctor", "--no-color")
-	if driftWordRe.MatchString(sanitizeDoctorOut(docClean)) {
-		t.Errorf("doctor reported unexpected drift on fresh setup:\n%s", docClean)
-	}
-	if claudeLine := findClaudeRuleLine(docClean); claudeLine == "" || !strings.Contains(claudeLine, "[OK]") || !strings.Contains(strings.ToLower(claudeLine), "current") {
-		t.Errorf("doctor fresh setup CLAUDE.md diagnostic not OK/current (got %q):\n%s", claudeLine, docClean)
-	}
+	docClean := repo.MustGitBy(t, "doctor", "--strict", "--no-color")
 	if !strings.Contains(docClean, "All health checks passed") {
 		t.Errorf("doctor fresh setup did not report all health checks passed:\n%s", docClean)
 	}
 
-	// Introduce manual drift inside managed block of CLAUDE.md.
-	drifted := strings.Replace(claudeMD, "## Git Commit Provenance", "## Drifted Provenance Rule", 1)
-	if drifted == claudeMD {
-		t.Fatalf("failed to mutate CLAUDE.md managed block for drift test")
-	}
-	repo.WriteFile(t, "CLAUDE.md", drifted)
-
-	docDrifted := repo.GitBy("doctor", "--no-color")
-	sanitizedDrift := strings.ToLower(sanitizeDoctorOut(docDrifted.Combined()))
-	if !strings.Contains(sanitizedDrift, "drift") && !strings.Contains(sanitizedDrift, "diff") && !strings.Contains(sanitizedDrift, "modified") && !strings.Contains(sanitizedDrift, "outdated") {
-		t.Errorf("doctor failed to flag drifted CLAUDE.md rule block:\n%s", docDrifted.Combined())
-	}
-	if claudeLine := findClaudeRuleLine(docDrifted.Combined()); claudeLine == "" || !strings.Contains(strings.ToLower(claudeLine), "drift") || !strings.Contains(claudeLine, "[WARN]") {
-		t.Errorf("doctor failed to flag CLAUDE.md line as [WARN] drifted (got %q):\n%s", claudeLine, docDrifted.Combined())
+	// Simulate version drift in ~/.git-by/shim-version.
+	env.WriteHomeFile(t, ".git-by/shim-version", "0.0.1-drifted\n")
+	docDrifted := repo.GitBy("doctor", "--strict", "--no-color")
+	docDrifted.RequireFailure(t, "doctor --strict on drifted shim-version")
+	if !strings.Contains(strings.ToLower(docDrifted.Combined()), "mismatch") {
+		t.Errorf("doctor failed to flag shim version mismatch:\n%s", docDrifted.Combined())
 	}
 
-	// Re-run setup to repair rule block idempotently while keeping native hooks intact.
-	repo.MustGitBy(t, "setup", "--project", "--agent", "claude", hookFlag, "--yes")
-	repaired := repo.ReadFile(t, "CLAUDE.md")
-	if repaired != claudeMD {
-		t.Errorf("re-running setup did not restore pristine CLAUDE.md:\nwant:\n%s\ngot:\n%s", claudeMD, repaired)
-	}
-
-	settingsAfterBytes := []byte(repo.ReadFile(t, ".claude/settings.json"))
-	cmdsAfter := w4ExtractHookCommands(t, settingsAfterBytes)
-	if len(cmdsAfter) != len(cmds) {
-		t.Errorf("setup re-run duplicated or removed native hook commands: before=%v after=%v", cmds, cmdsAfter)
-	}
-
-	docRepaired := repo.MustGitBy(t, "doctor", "--no-color")
-	if driftWordRe.MatchString(sanitizeDoctorOut(docRepaired)) {
-		t.Errorf("doctor still reported drift after setup repair:\n%s", docRepaired)
-	}
-	if claudeLine := findClaudeRuleLine(docRepaired); claudeLine == "" || !strings.Contains(claudeLine, "[OK]") || !strings.Contains(strings.ToLower(claudeLine), "current") {
-		t.Errorf("doctor repaired CLAUDE.md diagnostic not OK/current (got %q):\n%s", claudeLine, docRepaired)
-	}
+	// Re-run setup to repair shim stamp idempotently.
+	repo.MustGitBy(t, "setup", "--no-path", "--no-color")
+	docRepaired := repo.MustGitBy(t, "doctor", "--strict", "--no-color")
 	if !strings.Contains(docRepaired, "All health checks passed") {
 		t.Errorf("doctor repaired output did not report all health checks passed:\n%s", docRepaired)
 	}
 }
 
-func TestTier3_T3_07_SetupHarnessHookCommitStats(t *testing.T) {
+func TestTier3_T3_07_ShimPassiveProbeCommitStats(t *testing.T) {
 	env := NewTestEnv(t)
-	repo := env.InitRepo("t3-07")
+	shimDir, _ := env.InstallShim(t)
+	shimEnv := env.WithShimFirstPATH(shimDir)
+	repo := shimEnv.InitRepo("t3-07")
 	repo.CommitHuman(t, "README.md", "# T3-07\n", "chore: init")
-
-	hookFlag := discoverSetupHooksFlag(t, env)
-	repo.MustGitBy(t, "setup", "--project", "--agent", "claude", hookFlag, "--yes")
-
-	settingsBytes := []byte(repo.ReadFile(t, ".claude/settings.json"))
-	hookCmd := w4PickGitByHookCommand(t, w4ExtractHookCommands(t, settingsBytes), ".claude/settings.json")
-
-	payload := `{"session_id":"sess-t3-07","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git commit -m \"feat: deterministic hook\""},"model":"anthropic/claude-sonnet-5.5"}`
-	hookEnv := map[string]string{
-		"ANTHROPIC_MODEL": "anthropic/claude-sonnet-5.5",
-		"CLAUDE_MODEL":    "anthropic/claude-sonnet-5.5",
-	}
-	hookRes := w4RunExtractedHook(t, repo, hookEnv, payload, hookCmd)
-	assertHookIntercepted(t, "T3-07 Claude PreToolUse hook on plain git commit", hookRes)
-
-	sess, exists := repo.ReadSession(t)
-	if !exists {
-		t.Fatalf("expected harness-hook to populate by-session.json")
-	}
-	harnessVal, _ := sess["harness"].(string)
-	if !strings.Contains(strings.ToLower(harnessVal), "claude") {
-		t.Errorf("expected claude harness in by-session.json, got %v", sess)
-	}
-	impls := w4SliceStrings(sess, "implementers")
-	if len(impls) == 0 {
-		t.Errorf("expected harness-hook to record implementer model from runtime env/payload, got session=%v", sess)
-	}
 
 	repo.WriteFile(t, "hooked.go", "package hooked\nfunc Run() {}\n")
 	repo.MustGit(t, "add", "hooked.go")
-	repo.MustGitBy(t, "commit", "-m", "feat: via harness-hook")
+
+	// Plain `git commit` inside Claude Code environment is attributed transparently by PATH shim.
+	claudeEnv := map[string]string{
+		"CLAUDECODE":      "1",
+		"ANTHROPIC_MODEL": "anthropic/claude-sonnet-5.5",
+	}
+	shimEnv.RunGit(repo.Dir, claudeEnv, "", "commit", "-m", "feat: via PATH shim probe").RequireSuccess(t, "shim commit with claude env")
 
 	statsOut := repo.MustGitBy(t, "stats", "--json")
 	var rep w4StatsJSON
@@ -1166,7 +970,7 @@ func TestTier3_T3_12_CompletionNoColorHelpConsistency(t *testing.T) {
 
 	requiredCommands := []string{
 		"set", "unset", "status", "clear", "commit",
-		"hook", "setup", "stats", "blame", "log",
+		"setup", "stats", "blame", "log",
 		"check", "doctor", "completion",
 	}
 	for _, cmdName := range requiredCommands {

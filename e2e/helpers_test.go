@@ -190,6 +190,38 @@ func (e *TestEnv) WithMinimalPath(onlyGit bool) *TestEnv {
 	return &cp
 }
 
+// InstallShim runs `git-by setup --no-path --no-color` in the isolated HOME
+// and returns the shim directory and full path to the shim git executable.
+func (e *TestEnv) InstallShim(t *testing.T) (shimDir, shimPath string) {
+	t.Helper()
+	res := e.RunBinary(e.WorkRoot, nil, "", "setup", "--no-path", "--no-color")
+	res.RequireSuccess(t, "git-by setup --no-path")
+	shimDir = filepath.Join(e.Home, ".git-by", "shims")
+	name := "git"
+	if runtime.GOOS == "windows" {
+		name = "git.exe"
+	}
+	shimPath = filepath.Join(shimDir, name)
+	if _, err := os.Stat(shimPath); err != nil {
+		t.Fatalf("expected shim binary at %s: %v", shimPath, err)
+	}
+	return shimDir, shimPath
+}
+
+// WithShimFirstPATH returns a shallow copy of TestEnv whose PATH prepends
+// shimDir ahead of builtBinDir and the host PATH so invoking `git` goes
+// through the compiled shim binary.
+func (e *TestEnv) WithShimFirstPATH(shimDir string) *TestEnv {
+	cp := *e
+	parts := []string{shimDir, builtBinDir}
+	if orig := os.Getenv("PATH"); orig != "" {
+		parts = append(parts, orig)
+	}
+	p := strings.Join(parts, string(os.PathListSeparator))
+	cp.pathOverride = &p
+	return &cp
+}
+
 // WithoutGitByOnPATH returns a shallow copy of TestEnv whose PATH excludes builtBinDir
 // and any host directory containing a pre-installed git-by binary.
 func (e *TestEnv) WithoutGitByOnPATH() *TestEnv {
@@ -212,6 +244,48 @@ func (e *TestEnv) WithoutGitByOnPATH() *TestEnv {
 	p := strings.Join(kept, string(os.PathListSeparator))
 	cp.pathOverride = &p
 	return &cp
+}
+
+func lookupEnvSlice(env []string, key string) string {
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(k, key) {
+				return v
+			}
+		} else if k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+func findExeInPathList(name, pathList string) (string, bool) {
+	candidates := []string{name}
+	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+		candidates = []string{name + ".exe", name + ".com", name + ".cmd", name + ".bat", name}
+	}
+	for _, dir := range filepath.SplitList(pathList) {
+		dir = strings.TrimSpace(strings.Trim(dir, `"`))
+		if dir == "" {
+			continue
+		}
+		for _, c := range candidates {
+			full := filepath.Join(dir, c)
+			info, err := os.Stat(full)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+				continue
+			}
+			return full, true
+		}
+	}
+	return "", false
 }
 
 func hasBinaryInDir(dir, base string) bool {
@@ -266,6 +340,10 @@ func (e *TestEnv) buildEnv(extraEnv map[string]string) []string {
 	envMap["GIT_CONFIG_NOSYSTEM"] = "1"
 	envMap["GIT_CONFIG_GLOBAL"] = e.GlobalGitConfig
 	envMap["GIT_CEILING_DIRECTORIES"] = e.Root
+	// Isolate child processes from any AI IDE/agent hosting `go test` by default.
+	// Tests that explicitly exercise live process-tree detection can pass
+	// `"GIT_BY_NO_PROCESS_PROBE": ""` in extraEnv.
+	envMap["GIT_BY_NO_PROCESS_PROBE"] = "1"
 
 	// Apply caller overrides (explicit empty string deletes or sets empty).
 	for k, v := range extraEnv {
@@ -290,9 +368,19 @@ func (e *TestEnv) runExec(exe, dir string, extraEnv map[string]string, stdin str
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, exe, args...)
+	env := e.buildEnv(extraEnv)
+	resolvedExe := exe
+	if !filepath.IsAbs(exe) && !strings.ContainsAny(exe, `/\`) {
+		if pathVal := lookupEnvSlice(env, "PATH"); pathVal != "" {
+			if found, ok := findExeInPathList(exe, pathVal); ok {
+				resolvedExe = found
+			}
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, resolvedExe, args...)
 	cmd.Dir = dir
-	cmd.Env = e.buildEnv(extraEnv)
+	cmd.Env = env
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	} else {

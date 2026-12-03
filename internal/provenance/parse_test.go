@@ -498,3 +498,81 @@ func TestParseCommitAttribution_NestedAndUnclosedBrackets(t *testing.T) {
 		}
 	})
 }
+
+func TestParseCommitAttribution_HarnessOnly(t *testing.T) {
+	t.Parallel()
+
+	t.Run("case a: Assisted-by single token matches X-Agent-Harness without role models", func(t *testing.T) {
+		body := "Assisted-by: cursor [go-test]\nX-Agent-Harness: cursor\n"
+		attr := provenance.ParseCommitAttribution("Alice by cursor", body)
+		if !attr.IsAI {
+			t.Fatal("expected IsAI=true")
+		}
+		if attr.AuthorBaseName != "Alice" || attr.AuthorModel != "cursor" {
+			t.Errorf("AuthorBaseName=%q AuthorModel=%q, want Alice / cursor", attr.AuthorBaseName, attr.AuthorModel)
+		}
+		if attr.PrimaryModel != "" {
+			t.Errorf("PrimaryModel = %q, want empty for harness-only commit", attr.PrimaryModel)
+		}
+		if len(attr.Metadata.Implementers) != 0 {
+			t.Errorf("Implementers = %v, want empty", attr.Metadata.Implementers)
+		}
+		if attr.Metadata.Harness != "cursor" {
+			t.Errorf("Metadata.Harness = %q, want cursor", attr.Metadata.Harness)
+		}
+		if len(attr.AssistedBy) != 1 || attr.AssistedBy[0].Harness != "cursor" || attr.AssistedBy[0].Model != "" {
+			t.Errorf("AssistedBy = %+v, want Harness=cursor Model=''", attr.AssistedBy)
+		}
+		if !reflect.DeepEqual(attr.Metadata.Tools, []string{"go-test"}) {
+			t.Errorf("Tools = %v, want [go-test]", attr.Metadata.Tools)
+		}
+	})
+
+	t.Run("case a: normalized alias and custom harness with version", func(t *testing.T) {
+		body := "Assisted-by: antigravity\nX-Agent-Harness: agy@2.0.0\n"
+		attr := provenance.ParseCommitAttribution("Alice by antigravity", body)
+		if !attr.IsAI || attr.PrimaryModel != "" || len(attr.Metadata.Implementers) != 0 {
+			t.Fatalf("unexpected attribution: %+v", attr)
+		}
+		if len(attr.AssistedBy) != 1 || attr.AssistedBy[0].Harness != "antigravity" || attr.AssistedBy[0].Model != "" {
+			t.Errorf("AssistedBy = %+v", attr.AssistedBy)
+		}
+
+		customBody := "Assisted-by: my-ide\nX-Agent-Harness: my-ide@1.0\n"
+		customAttr := provenance.ParseCommitAttribution("Alice by my-ide", customBody)
+		if !customAttr.IsAI || customAttr.PrimaryModel != "" || len(customAttr.Metadata.Implementers) != 0 {
+			t.Fatalf("unexpected custom harness attribution: %+v", customAttr)
+		}
+		if len(customAttr.AssistedBy) != 1 || customAttr.AssistedBy[0].Harness != "my-ide" || customAttr.AssistedBy[0].Model != "" {
+			t.Errorf("custom AssistedBy = %+v", customAttr.AssistedBy)
+		}
+	})
+
+	t.Run("case b: Assisted-by known harness alone without X-Agent-* trailers", func(t *testing.T) {
+		body := "Assisted-by: cursor\n"
+		attr := provenance.ParseCommitAttribution("Alice by cursor", body)
+		if !attr.IsAI {
+			t.Fatal("expected IsAI=true")
+		}
+		if attr.PrimaryModel != "" {
+			t.Errorf("PrimaryModel = %q, want empty", attr.PrimaryModel)
+		}
+		if len(attr.Metadata.Implementers) != 0 {
+			t.Errorf("Implementers = %v, want empty", attr.Metadata.Implementers)
+		}
+		if len(attr.AssistedBy) != 1 || attr.AssistedBy[0].Harness != "cursor" || attr.AssistedBy[0].Model != "" {
+			t.Errorf("AssistedBy = %+v, want Harness=cursor Model=''", attr.AssistedBy)
+		}
+	})
+
+	t.Run("does not treat Assisted-by as harness-only when matching X-Agent role model exists", func(t *testing.T) {
+		body := "Assisted-by: cursor\nX-Agent-Implementer: custom/cursor\nX-Agent-Harness: cursor\n"
+		attr := provenance.ParseCommitAttribution("Alice by cursor", body)
+		if len(attr.AssistedBy) != 1 || attr.AssistedBy[0].Model != "cursor" || attr.AssistedBy[0].Harness != "" {
+			t.Errorf("AssistedBy = %+v, want Model=cursor Harness=''", attr.AssistedBy)
+		}
+		if !reflect.DeepEqual(attr.Metadata.Implementers, []string{"custom/cursor"}) {
+			t.Errorf("Implementers = %v, want [custom/cursor]", attr.Metadata.Implementers)
+		}
+	})
+}

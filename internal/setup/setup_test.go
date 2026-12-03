@@ -1,1096 +1,744 @@
 package setup
 
 import (
-	"bytes"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 )
 
-func TestRenderManagedBlock(t *testing.T) {
-	t.Parallel()
-
-	generic := RenderManagedBlock("")
-	if !strings.HasPrefix(generic, MarkerStart+"\n") {
-		t.Fatalf("expected prefix %q, got %q", MarkerStart, generic[:min(40, len(generic))])
-	}
-	if !strings.HasSuffix(generic, "\n"+MarkerEnd) {
-		t.Fatalf("expected suffix %q without trailing newline, got %q", MarkerEnd, generic[max(0, len(generic)-40):])
-	}
-	if strings.HasSuffix(generic, "\n") {
-		t.Fatalf("RenderManagedBlock must not end with trailing newline")
-	}
-	if !strings.Contains(generic, "--harness <your-harness-name>") {
-		t.Fatalf("expected generic harness placeholder, got:\n%s", generic)
-	}
-	if count := strings.Count(generic, "<your-harness-name>"); count != 6 {
-		t.Fatalf("expected 6 harness occurrences, got %d", count)
-	}
-
-	piBlock := RenderManagedBlock("  pi  ")
-	if strings.Contains(piBlock, "<your-harness-name>") || strings.Contains(piBlock, "<harness-name>") {
-		t.Fatalf("unexpected placeholder in pi block:\n%s", piBlock)
-	}
-	if count := strings.Count(piBlock, "--harness pi"); count != 6 {
-		t.Fatalf("expected 6 '--harness pi' occurrences, got %d", count)
+func makeLookup(env map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
 	}
 }
 
-func TestParseAgents(t *testing.T) {
-	t.Parallel()
+func writeFakeExecutable(t *testing.T, path string, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
 
-	got, err := ParseAgents(nil)
-	if err != nil || got != nil {
-		t.Fatalf("ParseAgents(nil) = (%v, %v), want (nil, nil)", got, err)
+func TestBaseDirAndShimDir(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	if got := ShimDir(home, makeLookup(nil)); got != filepath.Join(home, ".git-by", "shims") {
+		t.Fatalf("default ShimDir = %q, want %q", got, filepath.Join(home, ".git-by", "shims"))
 	}
 
-	got, err = ParseAgents([]string{
-		" Antigravity , pi-agent, pi-coding-agent ",
-		"CLAUDE-CODE,openai-codex,codex-cli,open-code,DEEPSEEK-HARNESS",
-		"agy,dsh,Cursor,codeium-windsurf,oh-my-pi,omp,claude,gemini-cli,github-copilot,gh-copilot,copilot-cli",
-		"cline,roo-code,roocode,roo-cline,kilocode,kilo-code,factory,factory-droid",
-		"ampcode,amp-code,block-goose,charm-crush,kiro-cli,aws-kiro,continue-dev,cn",
-		"trae-ide,auggie,augment-code,qwen-code,kimi-code,kimi-cli,codebuddy-code,tencent-codebuddy",
-		"jetbrains-junie,zed-editor,aider,open-hands,hermes-agent",
-	})
+	custom := filepath.Join(t.TempDir(), "custom-home")
+	if got := ShimDir(home, makeLookup(map[string]string{"GIT_BY_HOME": custom})); got != filepath.Join(custom, "shims") {
+		t.Fatalf("custom ShimDir = %q, want %q", got, filepath.Join(custom, "shims"))
+	}
+}
+
+func TestResolveTargetBinary_PrefersPathExcludingShimDir(t *testing.T) {
+	tmp := t.TempDir()
+	shimDir := filepath.Join(tmp, "shims")
+	brewBinDir := filepath.Join(tmp, "homebrew", "bin")
+	cellarBin := filepath.Join(tmp, "homebrew", "Cellar", "git-by", "1.0.0", "bin", "git-by.exe")
+
+	// Put a decoy git-by.exe inside shimDir that must be skipped.
+	writeFakeExecutable(t, filepath.Join(shimDir, "git-by.exe"), "decoy")
+	stableBin := filepath.Join(brewBinDir, "git-by.exe")
+	writeFakeExecutable(t, stableBin, "stable-v1")
+	writeFakeExecutable(t, cellarBin, "cellar-v1")
+
+	env := map[string]string{
+		"PATH": shimDir + ";" + brewBinDir,
+	}
+	got, err := ResolveTargetBinary(makeLookup(env), shimDir, cellarBin, "windows")
 	if err != nil {
-		t.Fatalf("ParseAgents unexpected error: %v", err)
+		t.Fatalf("ResolveTargetBinary error: %v", err)
 	}
-	want := SupportedAgentIDs()
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("ParseAgents = %v, want %v", got, want)
+	if !strings.EqualFold(filepath.Clean(got), filepath.Clean(stableBin)) {
+		t.Fatalf("got %q, want stable PATH binary %q", got, stableBin)
 	}
 
-	invalidInputs := [][]string{
-		{""},
-		{"   "},
-		{"agy,"},
-		{",pi"},
-		{"agy,,pi"},
-		{"unknown-agent"},
-		{"agy,not-a-real-harness"},
+	// When PATH has no git-by, fall back to fallbackExe.
+	got, err = ResolveTargetBinary(makeLookup(map[string]string{"PATH": shimDir}), shimDir, cellarBin, "windows")
+	if err != nil {
+		t.Fatalf("ResolveTargetBinary fallback error: %v", err)
 	}
-	for _, raw := range invalidInputs {
-		if _, err := ParseAgents(raw); err == nil {
-			t.Errorf("ParseAgents(%q) expected error, got nil", raw)
-		}
+	if filepath.Clean(got) != filepath.Clean(cellarBin) {
+		t.Fatalf("got %q, want fallback %q", got, cellarBin)
 	}
 }
 
-func TestGlobalAutoDetectionSafetyAndRoundtrip(t *testing.T) {
-	t.Parallel()
+func TestRun_DarwinLifecycleAndProfiles(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := filepath.Join(tmp, "bin", "git-by")
+	writeFakeExecutable(t, targetBin, "binary-v1")
 
-	home := t.TempDir()
+	// Pre-populate .zprofile with existing user content (including path_helper)
+	// and create ~/.bashrc and ~/.config/fish so optional targets activate.
+	zprofilePath := filepath.Join(home, ".zprofile")
+	origZprofile := "# existing user zprofile\neval \"$(/usr/libexec/path_helper -s)\"\n"
+	if err := os.WriteFile(zprofilePath, []byte(origZprofile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bashrcPath := filepath.Join(home, ".bashrc")
+	if err := os.WriteFile(bashrcPath, []byte("# existing bashrc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".config", "fish"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	// Create .gemini, .pi (with existing user rules), and .claude; leave .codex and .config/opencode absent.
-	mustMkdirAll(t, filepath.Join(home, ".gemini"))
-	mustMkdirAll(t, filepath.Join(home, ".pi", "agent"))
-	mustMkdirAll(t, filepath.Join(home, ".claude"))
+	opts := Options{
+		HomeDir:    home,
+		AppVersion: "1.2.3",
+		TargetBin:  targetBin,
+		LookupEnv:  makeLookup(map[string]string{}),
+		GOOS:       "darwin",
+	}
 
-	piPath := filepath.Join(home, ".pi", "agent", "APPEND_SYSTEM.md")
-	origPiContent := []byte("# Personal Pi System Prompt\n\n- Prefer small, focused functions.\n- Always run unit tests before finishing.\n")
-	mustWriteFile(t, piPath, origPiContent, 0o600)
-
-	// 1. Dry-run first: zero filesystem mutations.
-	drySummary, err := Run(Options{
-		Scope:   ScopeGlobal,
-		HomeDir: home,
-		DryRun:  true,
-	})
+	// DryRun must make no filesystem changes.
+	dryOpts := opts
+	dryOpts.DryRun = true
+	drySum, err := Run(dryOpts)
 	if err != nil {
 		t.Fatalf("DryRun failed: %v", err)
 	}
-	if drySummary.ActiveCount != 3 {
-		t.Fatalf("DryRun ActiveCount = %d, want 3", drySummary.ActiveCount)
+	if drySum.ActiveCount == 0 {
+		t.Fatalf("expected non-zero ActiveCount in DryRun")
 	}
-	wantAutoResults := len(SupportedAgentIDs()) - 2 // all global harnesses except cursor/windsurf dotfiles
-	if len(drySummary.Results) != wantAutoResults {
-		t.Fatalf("DryRun len(Results) = %d, want %d", len(drySummary.Results), wantAutoResults)
-	}
-	assertNotExists(t, filepath.Join(home, ".gemini", "config"))
-	assertNotExists(t, filepath.Join(home, ".gemini", "GEMINI.md"))
-	assertNotExists(t, filepath.Join(home, ".claude", "rules"))
-	assertNotExists(t, filepath.Join(home, ".codex"))
-	assertNotExists(t, filepath.Join(home, ".config"))
-	assertNotExists(t, filepath.Join(home, ".dsh"))
-	assertNotExists(t, filepath.Join(home, ".copilot"))
-	assertNotExists(t, filepath.Join(home, ".cline"))
-	assertNotExists(t, filepath.Join(home, ".roo"))
-	assertNotExists(t, filepath.Join(home, ".kilocode"))
-	if gotPi := mustReadFile(t, piPath); !bytes.Equal(gotPi, origPiContent) {
-		t.Fatalf("DryRun mutated %s", piPath)
+	if _, err := os.Lstat(ShimBinaryPath(home, opts.LookupEnv, "darwin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("DryRun should not create shim binary")
 	}
 
-	// 2. Real global install.
-	sum1, err := Run(Options{
-		Scope:   ScopeGlobal,
-		HomeDir: home,
-	})
+	// Real install.
+	sum, err := Run(opts)
 	if err != nil {
-		t.Fatalf("Run global install failed: %v", err)
+		t.Fatalf("darwin install failed: %v", err)
 	}
-	if sum1.ActiveCount != 3 {
-		t.Fatalf("ActiveCount = %d, want 3", sum1.ActiveCount)
-	}
-
-	var rendered bytes.Buffer
-	if err := RenderSummary(&rendered, sum1, false); err != nil {
-		t.Fatalf("RenderSummary error: %v", err)
-	}
-	wantSummary := strings.Join([]string{
-		"git-by setup (global)",
-		"",
-		"  ✔ Antigravity        installed   ~/.gemini/config/rules/git-by.md",
-		"  ✔ Pi Agent           updated     ~/.pi/agent/APPEND_SYSTEM.md",
-		"  ✔ Claude Code        installed   ~/.claude/rules/git-by.md",
-		"  - Codex              skipped     (~/.codex not found)",
-		"  - OpenCode           skipped     (~/.config/opencode not found)",
-		"  - DeepSeek Harness   skipped     (~/.dsh not found)",
-		"  - Oh My Pi           skipped     (~/.omp not found)",
-		"  - Gemini CLI         skipped     (~/.gemini/settings.json not found)",
-		"  - GitHub Copilot     skipped     (~/.copilot not found)",
-		"  - Cline              skipped     (~/.cline not found)",
-		"  - Roo Code           skipped     (~/.roo not found)",
-		"  - Kilo Code          skipped     (~/.kilocode not found)",
-		"  - Factory Droid      skipped     (~/.factory not found)",
-		"  - Amp                skipped     (~/.config/amp not found)",
-		"  - Goose              skipped     (~/.config/goose not found)",
-		"  - Crush              skipped     (~/.config/crush not found)",
-		"  - Kiro               skipped     (~/.kiro not found)",
-		"  - Continue           skipped     (~/.continue not found)",
-		"  - Trae               skipped     (~/.trae not found)",
-		"  - Augment            skipped     (~/.augment not found)",
-		"  - Qwen Code          skipped     (~/.qwen not found)",
-		"  - Kimi Code          skipped     (~/.kimi-code not found)",
-		"  - CodeBuddy          skipped     (~/.codebuddy not found)",
-		"  - Junie              skipped     (~/.junie not found)",
-		"  - Zed                skipped     (~/.config/zed not found)",
-		"  - Aider              skipped     (~/.aider not found)",
-		"  - OpenHands          skipped     (~/.openhands not found)",
-		"  - Hermes Agent       skipped     (~/.hermes not found)",
-		"",
-		"Configured 3 agent(s). Your AI commits will now carry provenance automatically.",
-		"",
-	}, "\n")
-	if rendered.String() != wantSummary {
-		t.Fatalf("RenderSummary mismatch:\ngot:\n%s\nwant:\n%s", rendered.String(), wantSummary)
+	if sum.ActiveCount != 6 { // shim + zshenv + zprofile + zshrc + bashrc + fish
+		t.Fatalf("ActiveCount = %d, want 6; results=%+v", sum.ActiveCount, sum.Results)
 	}
 
-	// Verify colored output renders without error and includes ANSI sequences.
-	var colored bytes.Buffer
-	if err := RenderSummary(&colored, sum1, true); err != nil {
-		t.Fatalf("RenderSummary(color=true) error: %v", err)
-	}
-	if !strings.Contains(colored.String(), "\x1b[") {
-		t.Fatalf("expected ANSI codes when color=true")
+	// Verify version stamp.
+	if got := readVersionStamp(VersionFilePath(home, opts.LookupEnv)); got != "1.2.3" {
+		t.Fatalf("shim-version = %q, want 1.2.3", got)
 	}
 
-	// Uninstalled tools MUST NOT have top-level dirs created.
-	assertNotExists(t, filepath.Join(home, ".codex"))
-	assertNotExists(t, filepath.Join(home, ".config"))
-	assertNotExists(t, filepath.Join(home, ".dsh"))
-	assertNotExists(t, filepath.Join(home, ".cursor"))
-	assertNotExists(t, filepath.Join(home, ".cursorrules"))
-	assertNotExists(t, filepath.Join(home, ".windsurfrules"))
-
-	agyPath := filepath.Join(home, ".gemini", "config", "rules", "git-by.md")
-	claudePath := filepath.Join(home, ".claude", "rules", "git-by.md")
-
-	if got := string(mustReadFile(t, agyPath)); got != RenderManagedBlock("antigravity")+"\n" {
-		t.Fatalf("unexpected Antigravity rule content:\n%s", got)
-	}
-	if got := string(mustReadFile(t, claudePath)); got != RenderManagedBlock("claude-code")+"\n" {
-		t.Fatalf("unexpected Claude rule content:\n%s", got)
-	}
-	piUpdated := mustReadFile(t, piPath)
-	if count := bytes.Count(piUpdated, []byte(MarkerStart)); count != 1 {
-		t.Fatalf("expected 1 MarkerStart in APPEND_SYSTEM.md, got %d", count)
-	}
-	if !bytes.Contains(piUpdated, []byte("--harness pi")) {
-		t.Fatalf("expected '--harness pi' in APPEND_SYSTEM.md")
-	}
-	// Verify file permissions preserved on APPEND_SYSTEM.md (0600 on POSIX).
-	info, err := os.Stat(piPath)
+	// Verify managed block was appended AFTER existing path_helper line in .zprofile.
+	zprofileData, err := os.ReadFile(zprofilePath)
 	if err != nil {
-		t.Fatalf("stat %s: %v", piPath, err)
+		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected mode 0600 preserved on %s, got %v", piPath, info.Mode().Perm())
+	zprofileStr := string(zprofileData)
+	phIdx := strings.Index(zprofileStr, "path_helper")
+	markerIdx := strings.Index(zprofileStr, MarkerStart)
+	if phIdx < 0 || markerIdx < 0 || markerIdx < phIdx {
+		t.Fatalf("expected git-by block appended after path_helper in .zprofile:\n%s", zprofileStr)
+	}
+	if !strings.Contains(zprofileStr, MarkerEnd) {
+		t.Fatalf("missing MarkerEnd in .zprofile")
 	}
 
-	// 3. Stale block update + second-run idempotency.
-	stalePi := strings.Replace(string(piUpdated), "git by commit", "OLD_STALE_INSTRUCTION", 1)
-	mustWriteFile(t, piPath, []byte(stalePi), 0o600)
+	// Verify fish conf created.
+	fishPath := filepath.Join(home, ".config", "fish", "conf.d", "git-by.fish")
+	if _, err := os.Stat(fishPath); err != nil {
+		t.Fatalf("expected fish conf at %s: %v", fishPath, err)
+	}
 
-	sum2, err := Run(Options{
-		Scope:   ScopeGlobal,
-		HomeDir: home,
-	})
+	// Idempotent re-run must skip everything.
+	sum2, err := Run(opts)
 	if err != nil {
-		t.Fatalf("second Run failed: %v", err)
+		t.Fatalf("second darwin run failed: %v", err)
 	}
-	if sum2.ActiveCount != 3 {
-		t.Fatalf("second Run ActiveCount = %d, want 3", sum2.ActiveCount)
-	}
-	piAfterSecond := mustReadFile(t, piPath)
-	if !bytes.Equal(piAfterSecond, piUpdated) {
-		t.Fatalf("stale block was not cleanly updated:\ngot:\n%s\nwant:\n%s", piAfterSecond, piUpdated)
-	}
-	if count := bytes.Count(piAfterSecond, []byte(MarkerStart)); count != 1 {
-		t.Fatalf("duplicate block after second run: count=%d", count)
+	if sum2.ActiveCount != 0 {
+		t.Fatalf("expected idempotent ActiveCount=0, got %d; results=%+v", sum2.ActiveCount, sum2.Results)
 	}
 
-	// Third run with identical content remains 100% idempotent.
-	if _, err := Run(Options{Scope: ScopeGlobal, HomeDir: home}); err != nil {
-		t.Fatalf("third Run failed: %v", err)
-	}
-	if got := mustReadFile(t, piPath); !bytes.Equal(got, piUpdated) {
-		t.Fatalf("third Run changed content unexpectedly")
-	}
-
-	// 4. Uninstall dry-run: zero mutations.
-	dryUninstall, err := Run(Options{
-		Scope:     ScopeGlobal,
-		HomeDir:   home,
-		Uninstall: true,
-		DryRun:    true,
-	})
+	// Uninstall must cleanly remove shim, version stamp, fish file, and blocks while preserving user lines.
+	unOpts := opts
+	unOpts.Uninstall = true
+	unSum, err := Run(unOpts)
 	if err != nil {
-		t.Fatalf("DryRun uninstall failed: %v", err)
+		t.Fatalf("darwin uninstall failed: %v", err)
 	}
-	if dryUninstall.ActiveCount != 3 {
-		t.Fatalf("DryRun uninstall ActiveCount = %d, want 3", dryUninstall.ActiveCount)
+	if unSum.ActiveCount != 6 {
+		t.Fatalf("uninstall ActiveCount = %d, want 6; results=%+v", unSum.ActiveCount, unSum.Results)
 	}
-	assertFileExists(t, agyPath)
-	assertFileExists(t, claudePath)
-
-	// 5. Real uninstall: standalone files deleted, shared file restored byte-for-byte.
-	unSum, err := Run(Options{
-		Scope:     ScopeGlobal,
-		HomeDir:   home,
-		Uninstall: true,
-	})
+	if _, err := os.Lstat(ShimBinaryPath(home, opts.LookupEnv, "darwin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected shim removed")
+	}
+	if _, err := os.Stat(fishPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty fish conf file removed")
+	}
+	zprofileAfter, err := os.ReadFile(zprofilePath)
 	if err != nil {
-		t.Fatalf("Uninstall failed: %v", err)
+		t.Fatal(err)
 	}
-	if unSum.ActiveCount != 3 {
-		t.Fatalf("Uninstall ActiveCount = %d, want 3", unSum.ActiveCount)
-	}
-	assertNotExists(t, agyPath)
-	assertNotExists(t, claudePath)
-	assertFileExists(t, piPath)
-
-	restoredPi := mustReadFile(t, piPath)
-	if !bytes.Equal(restoredPi, origPiContent) {
-		t.Fatalf("APPEND_SYSTEM.md not restored byte-for-byte!\ngot:  %q\nwant: %q", restoredPi, origPiContent)
-	}
-
-	// Re-running uninstall when already clean skips all targets.
-	unSum2, err := Run(Options{
-		Scope:     ScopeGlobal,
-		HomeDir:   home,
-		Uninstall: true,
-	})
-	if err != nil {
-		t.Fatalf("second Uninstall failed: %v", err)
-	}
-	if unSum2.ActiveCount != 0 {
-		t.Fatalf("second Uninstall ActiveCount = %d, want 0", unSum2.ActiveCount)
+	if string(zprofileAfter) != origZprofile {
+		t.Fatalf(".zprofile not cleanly restored:\ngot:  %q\nwant: %q", string(zprofileAfter), origZprofile)
 	}
 }
 
-func TestByteForByteLosslessRoundtripAllPositions(t *testing.T) {
-	t.Parallel()
-
-	t.Run("user_content_before_single_and_multi_newline_and_crlf", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name string
-			orig []byte
-		}{
-			{
-				name: "standard_posix",
-				orig: []byte("# Team Engineering Rules\n\n1. Write table-driven tests.\n2. Keep commits atomic.\n"),
-			},
-			{
-				name: "trailing_blank_line",
-				orig: []byte("# Header\n\nIndented code:\n    go test ./...\n\n"),
-			},
-			{
-				name: "crlf_windows_style",
-				orig: []byte("# Windows Rules\r\n\r\n- Keep CRLF intact.\r\n"),
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				root := t.TempDir()
-				agentsMD := filepath.Join(root, "AGENTS.md")
-				mustWriteFile(t, agentsMD, tc.orig, 0o644)
-
-				if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
-					t.Fatalf("install failed: %v", err)
-				}
-				installed := mustReadFile(t, agentsMD)
-				if !bytes.Contains(installed, []byte(MarkerStart)) || !bytes.Contains(installed, []byte(MarkerEnd)) {
-					t.Fatalf("markers missing after install")
-				}
-
-				if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root, Uninstall: true}); err != nil {
-					t.Fatalf("uninstall failed: %v", err)
-				}
-				restored := mustReadFile(t, agentsMD)
-				if !bytes.Equal(restored, tc.orig) {
-					t.Fatalf("roundtrip mismatch:\ngot:  %q\nwant: %q", restored, tc.orig)
-				}
-			})
-		}
-	})
-
-	t.Run("user_content_after_block", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		agentsMD := filepath.Join(root, "AGENTS.md")
-
-		// Install into empty project first (block at top), then user appends content below block.
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
-			t.Fatalf("initial install failed: %v", err)
-		}
-		userAfter := []byte("## Custom Project Guidelines\n\n- Never break public APIs.\n")
-		combined := append(mustReadFile(t, agentsMD), append([]byte("\n"), userAfter...)...)
-		mustWriteFile(t, agentsMD, combined, 0o644)
-
-		// Upsert updates in-place preserving trailing user content.
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root, Agents: []string{"codex"}}); err != nil {
-			t.Fatalf("upsert failed: %v", err)
-		}
-		updated := mustReadFile(t, agentsMD)
-		if !bytes.Contains(updated, []byte("--harness codex")) {
-			t.Fatalf("expected codex harness after upsert")
-		}
-		if !bytes.HasSuffix(updated, userAfter) {
-			t.Fatalf("user content after block was not preserved")
-		}
-
-		// Uninstall strips top block + blank separator, leaving exact userAfter bytes.
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root, Uninstall: true}); err != nil {
-			t.Fatalf("uninstall failed: %v", err)
-		}
-		restored := mustReadFile(t, agentsMD)
-		if !bytes.Equal(restored, userAfter) {
-			t.Fatalf("after-block roundtrip mismatch:\ngot:  %q\nwant: %q", restored, userAfter)
-		}
-	})
-
-	t.Run("user_content_before_and_after_block", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		agentsMD := filepath.Join(root, "AGENTS.md")
-
-		userBefore := "# Architecture Overview\n\nAll packages live under `internal/`.\n"
-		userAfter := "## Testing Policy\n\nRun `go test -race ./...` before committing.\n"
-		origSurrounding := []byte(userBefore + "\n" + userAfter)
-
-		withMiddleBlock := []byte(userBefore + "\n" + RenderManagedBlock("old-harness") + "\n\n" + userAfter)
-		mustWriteFile(t, agentsMD, withMiddleBlock, 0o644)
-
-		// Upsert replaces only managed block in the middle, preserving 100% of bytes before and after.
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
-			t.Fatalf("upsert middle block failed: %v", err)
-		}
-		afterUpsert := string(mustReadFile(t, agentsMD))
-		wantMiddle := userBefore + "\n" + RenderManagedBlock("") + "\n\n" + userAfter
-		if afterUpsert != wantMiddle {
-			t.Fatalf("middle upsert mismatch:\ngot:\n%s\nwant:\n%s", afterUpsert, wantMiddle)
-		}
-
-		// Uninstall restores surrounding document with a single blank line between before and after.
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root, Uninstall: true}); err != nil {
-			t.Fatalf("uninstall middle block failed: %v", err)
-		}
-		restored := mustReadFile(t, agentsMD)
-		if !bytes.Equal(restored, origSurrounding) {
-			t.Fatalf("middle roundtrip mismatch:\ngot:  %q\nwant: %q", restored, origSurrounding)
-		}
-	})
-
-	t.Run("shared_empty_file_deleted_on_uninstall", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		agentsMD := filepath.Join(root, "AGENTS.md")
-		mustWriteFile(t, agentsMD, []byte{}, 0o644)
-
-		sum, err := Run(Options{Scope: ScopeProject, ProjectRoot: root})
-		if err != nil {
-			t.Fatalf("install into empty shared file failed: %v", err)
-		}
-		if sum.Results[0].Action != ActionUpdated {
-			t.Fatalf("Action = %q, want %q", sum.Results[0].Action, ActionUpdated)
-		}
-
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root, Uninstall: true}); err != nil {
-			t.Fatalf("uninstall failed: %v", err)
-		}
-		assertNotExists(t, agentsMD)
-	})
-}
-
-func TestGlobalCursorAndWindsurfDetectionAndExplicitFilter(t *testing.T) {
-	t.Parallel()
-
-	t.Run("explicit_without_dirs_creates_zero_directories", func(t *testing.T) {
-		t.Parallel()
-		home := t.TempDir()
-
-		sum, err := Run(Options{
-			Scope:   ScopeGlobal,
-			HomeDir: home,
-			Agents:  []string{"cursor", "windsurf", "codex"},
-		})
-		if err != nil {
-			t.Fatalf("Run failed: %v", err)
-		}
-		if sum.ActiveCount != 2 {
-			t.Fatalf("ActiveCount = %d, want 2", sum.ActiveCount)
-		}
-		assertFileExists(t, filepath.Join(home, ".cursorrules"))
-		assertFileExists(t, filepath.Join(home, ".windsurfrules"))
-		assertNotExists(t, filepath.Join(home, ".cursor"))
-		assertNotExists(t, filepath.Join(home, ".codeium"))
-		assertNotExists(t, filepath.Join(home, ".codex"))
-
-		// Subsequent auto-scan now includes Cursor and Windsurf because .cursorrules/.windsurfrules exist.
-		autoSum, err := Run(Options{Scope: ScopeGlobal, HomeDir: home})
-		if err != nil {
-			t.Fatalf("auto-scan failed: %v", err)
-		}
-		if len(autoSum.Results) != len(SupportedAgentIDs()) {
-			t.Fatalf("expected %d targets in auto-scan when cursor+windsurf rules exist, got %d", len(SupportedAgentIDs()), len(autoSum.Results))
-		}
-
-		// Auto-scan uninstall removes both dot-files completely since they have no user content.
-		if _, err := Run(Options{Scope: ScopeGlobal, HomeDir: home, Uninstall: true}); err != nil {
-			t.Fatalf("uninstall failed: %v", err)
-		}
-		assertNotExists(t, filepath.Join(home, ".cursorrules"))
-		assertNotExists(t, filepath.Join(home, ".windsurfrules"))
-	})
-
-	t.Run("explicit_with_existing_tool_dirs_uses_nested_paths", func(t *testing.T) {
-		t.Parallel()
-		home := t.TempDir()
-		mustMkdirAll(t, filepath.Join(home, ".cursor"))
-		mustMkdirAll(t, filepath.Join(home, ".codeium", "windsurf"))
-
-		sum, err := Run(Options{
-			Scope:   ScopeGlobal,
-			HomeDir: home,
-			Agents:  []string{"cursor", "windsurf"},
-		})
-		if err != nil {
-			t.Fatalf("Run failed: %v", err)
-		}
-		if sum.ActiveCount != 2 {
-			t.Fatalf("ActiveCount = %d, want 2", sum.ActiveCount)
-		}
-		cursorRule := filepath.Join(home, ".cursor", "rules", "git-by.md")
-		windsurfRule := filepath.Join(home, ".codeium", "windsurf", "memories", "global_rules.md")
-		assertFileExists(t, cursorRule)
-		assertFileExists(t, windsurfRule)
-		assertNotExists(t, filepath.Join(home, ".cursorrules"))
-		assertNotExists(t, filepath.Join(home, ".windsurfrules"))
-
-		// Auto-scan picks up both nested files and uninstalls them cleanly.
-		unSum, err := Run(Options{Scope: ScopeGlobal, HomeDir: home, Uninstall: true})
-		if err != nil {
-			t.Fatalf("uninstall failed: %v", err)
-		}
-		if unSum.ActiveCount != 2 {
-			t.Fatalf("uninstall ActiveCount = %d, want 2", unSum.ActiveCount)
-		}
-		assertNotExists(t, cursorRule)
-		assertNotExists(t, windsurfRule)
-	})
-}
-
-func TestProjectScopeRulesAndAgentMapping(t *testing.T) {
-	t.Parallel()
-
-	root := t.TempDir()
-	claudeMD := filepath.Join(root, "CLAUDE.md")
-	origClaude := []byte("# Claude Project Instructions\n\nFollow Go style.\n")
-	mustWriteFile(t, claudeMD, origClaude, 0o644)
-
-	// 1. Default --project: creates AGENTS.md (<your-harness-name>) and updates existing CLAUDE.md (claude-code);
-	// does NOT create .cursorrules or .windsurfrules.
-	sum, err := Run(Options{
-		Scope:       ScopeProject,
-		ProjectRoot: root,
-	})
-	if err != nil {
-		t.Fatalf("Run project failed: %v", err)
-	}
-	if sum.ActiveCount != 2 || len(sum.Results) != 2 {
-		t.Fatalf("unexpected project summary: ActiveCount=%d len=%d", sum.ActiveCount, len(sum.Results))
-	}
-
-	agentsMD := filepath.Join(root, "AGENTS.md")
-	assertFileExists(t, agentsMD)
-	assertNotExists(t, filepath.Join(root, ".cursorrules"))
-	assertNotExists(t, filepath.Join(root, ".windsurfrules"))
-
-	if got := string(mustReadFile(t, agentsMD)); !strings.Contains(got, "--harness <your-harness-name>") {
-		t.Fatalf("expected generic harness in AGENTS.md, got:\n%s", got)
-	}
-	if got := string(mustReadFile(t, claudeMD)); !strings.Contains(got, "--harness claude-code") {
-		t.Fatalf("expected claude-code harness in CLAUDE.md, got:\n%s", got)
-	}
-
-	// 2. Explicit single AGENTS.md agent (--agent agy) sets specific harness; explicit --agent cursor creates .cursorrules.
-	sumSingle, err := Run(Options{
-		Scope:       ScopeProject,
-		ProjectRoot: root,
-		Agents:      []string{"agy", "cursor"},
-	})
-	if err != nil {
-		t.Fatalf("Run project --agent agy,cursor failed: %v", err)
-	}
-	if sumSingle.ActiveCount != 2 {
-		t.Fatalf("ActiveCount = %d, want 2", sumSingle.ActiveCount)
-	}
-	if got := string(mustReadFile(t, agentsMD)); !strings.Contains(got, "--harness antigravity") {
-		t.Fatalf("expected antigravity harness when single AGENTS.md agent requested, got:\n%s", got)
-	}
-	assertFileExists(t, filepath.Join(root, ".cursorrules"))
-
-	// 3. Multiple AGENTS.md-mapped agents (--agent agy,pi) deduplicate AGENTS.md and use generic placeholder.
-	sumMulti, err := Run(Options{
-		Scope:       ScopeProject,
-		ProjectRoot: root,
-		Agents:      []string{"agy", "pi"},
-	})
-	if err != nil {
-		t.Fatalf("Run project --agent agy,pi failed: %v", err)
-	}
-	if len(sumMulti.Results) != 1 {
-		t.Fatalf("expected deduplicated single AGENTS.md result, got %d", len(sumMulti.Results))
-	}
-	if got := string(mustReadFile(t, agentsMD)); !strings.Contains(got, "--harness <your-harness-name>") {
-		t.Fatalf("expected generic harness when multiple AGENTS.md agents requested, got:\n%s", got)
-	}
-
-	// 4. Uninstall all project rules: deletes created AGENTS.md and .cursorrules, restores CLAUDE.md byte-for-byte.
-	unSum, err := Run(Options{
-		Scope:       ScopeProject,
-		ProjectRoot: root,
-		Uninstall:   true,
-	})
-	if err != nil {
-		t.Fatalf("project uninstall failed: %v", err)
-	}
-	if unSum.ActiveCount != 3 {
-		t.Fatalf("project uninstall ActiveCount = %d, want 3", unSum.ActiveCount)
-	}
-	assertNotExists(t, agentsMD)
-	assertNotExists(t, filepath.Join(root, ".cursorrules"))
-	if got := mustReadFile(t, claudeMD); !bytes.Equal(got, origClaude) {
-		t.Fatalf("CLAUDE.md not restored byte-for-byte:\ngot:  %q\nwant: %q", got, origClaude)
-	}
-}
-
-func TestDeepSeekHarnessGlobalDSHHomeAndProjectMapping(t *testing.T) {
-	t.Parallel()
-
-	home := t.TempDir()
-	origDshNotes := []byte("# Global DeepSeek Harness Instructions\n\n- Keep diffs focused.\n")
-	dshAgentsPath := filepath.Join(home, ".dsh", "AGENTS.md")
-	mustWriteFile(t, dshAgentsPath, origDshNotes, 0o644)
-
-	// 1. Auto-detects ~/.dsh and updates ~/.dsh/AGENTS.md with --harness dsh.
-	sum, err := Run(Options{Scope: ScopeGlobal, HomeDir: home})
-	if err != nil {
-		t.Fatalf("Run global with ~/.dsh failed: %v", err)
-	}
-	if sum.ActiveCount != 1 {
-		t.Fatalf("ActiveCount = %d, want 1", sum.ActiveCount)
-	}
-	gotDsh := string(mustReadFile(t, dshAgentsPath))
-	if !strings.HasPrefix(gotDsh, string(origDshNotes)) || !strings.Contains(gotDsh, "--harness dsh") {
-		t.Fatalf("unexpected ~/.dsh/AGENTS.md content:\n%s", gotDsh)
-	}
-
-	// Lossless uninstall restores ~/.dsh/AGENTS.md byte-for-byte.
-	if _, err := Run(Options{Scope: ScopeGlobal, HomeDir: home, Uninstall: true}); err != nil {
-		t.Fatalf("Uninstall ~/.dsh/AGENTS.md failed: %v", err)
-	}
-	if restored := mustReadFile(t, dshAgentsPath); !bytes.Equal(restored, origDshNotes) {
-		t.Fatalf("~/.dsh/AGENTS.md not restored byte-for-byte:\ngot: %q\nwant: %q", restored, origDshNotes)
-	}
-
-	// 2. Respects $DSH_HOME (including tilde expansion ~/custom-dsh).
-	customDir := filepath.Join(home, "custom-dsh")
-	mustMkdirAll(t, customDir)
-	sumCustom, err := Run(Options{
-		Scope:   ScopeGlobal,
-		HomeDir: home,
-		DSHHome: "~/custom-dsh",
-		Agents:  []string{"dsh"},
-	})
-	if err != nil {
-		t.Fatalf("Run with DSHHome failed: %v", err)
-	}
-	if sumCustom.ActiveCount != 1 {
-		t.Fatalf("ActiveCount = %d, want 1", sumCustom.ActiveCount)
-	}
-	customAgents := filepath.Join(customDir, "AGENTS.md")
-	assertFileExists(t, customAgents)
-	if !strings.Contains(string(mustReadFile(t, customAgents)), "--harness dsh") {
-		t.Fatalf("expected --harness dsh in %s", customAgents)
-	}
-
-	// 3. Project scope --agent dsh maps to AGENTS.md with --harness dsh.
-	projRoot := t.TempDir()
-	projSum, err := Run(Options{
-		Scope:       ScopeProject,
-		ProjectRoot: projRoot,
-		Agents:      []string{"dsh"},
-	})
-	if err != nil {
-		t.Fatalf("Run project --agent dsh failed: %v", err)
-	}
-	if projSum.ActiveCount != 1 || projSum.Results[0].DisplayName != "DeepSeek Harness" {
-		t.Fatalf("unexpected project dsh summary: %+v", projSum)
-	}
-	if !strings.Contains(string(mustReadFile(t, filepath.Join(projRoot, "AGENTS.md"))), "--harness dsh") {
-		t.Fatalf("expected --harness dsh in project AGENTS.md")
-	}
-}
-
-func TestAllMainstreamHarnessesGlobalAndProjectRoundtrip(t *testing.T) {
-	t.Parallel()
-
-	t.Run("global_all_harnesses_install_and_lossless_uninstall", func(t *testing.T) {
-		t.Parallel()
-		home := t.TempDir()
-
-		// Simulate Gemini CLI marker + user content in a few shared global files to verify lossless roundtrip.
-		mustWriteFile(t, filepath.Join(home, ".gemini", "settings.json"), []byte("{}\n"), 0o644)
-		origCopilot := []byte("# Personal Copilot Rules\n\n- Prefer small PRs.\n")
-		mustWriteFile(t, filepath.Join(home, ".copilot", "copilot-instructions.md"), origCopilot, 0o644)
-		origGoose := []byte("# Personal Goose Hints\n\n- Run tests first.\n")
-		mustWriteFile(t, filepath.Join(home, ".config", "goose", ".goosehints"), origGoose, 0o644)
-		origHermes := []byte("# Hermes Soul\n\n- Be direct and precise.\n")
-		mustWriteFile(t, filepath.Join(home, ".hermes", "SOUL.md"), origHermes, 0o644)
-
-		allIDs := SupportedAgentIDs()
-		// Interactive selection installs all 29 harnesses even when directories were absent!
-		sum, err := Run(Options{
-			Scope:             ScopeGlobal,
-			HomeDir:           home,
-			SelectedTargets:   allIDs,
-			CreateMissingDirs: true,
-		})
-		if err != nil {
-			t.Fatalf("install all harnesses failed: %v", err)
-		}
-		if sum.ActiveCount != len(allIDs) {
-			t.Fatalf("ActiveCount = %d, want %d", sum.ActiveCount, len(allIDs))
-		}
-
-		expectedGlobal := []struct {
-			id      string
-			rel     string
-			harness string
-		}{
-			{"agy", ".gemini/config/rules/git-by.md", "antigravity"},
-			{"pi", ".pi/agent/APPEND_SYSTEM.md", "pi"},
-			{"claude", ".claude/rules/git-by.md", "claude-code"},
-			{"codex", ".codex/AGENTS.md", "codex"},
-			{"opencode", ".config/opencode/AGENTS.md", "opencode"},
-			{"dsh", ".dsh/AGENTS.md", "dsh"},
-			{"cursor", ".cursorrules", "cursor"},
-			{"windsurf", ".windsurfrules", "windsurf"},
-			{"omp", ".omp/agent/APPEND_SYSTEM.md", "omp"},
-			{"gemini", ".gemini/GEMINI.md", "gemini-cli"},
-			{"copilot", ".copilot/copilot-instructions.md", "copilot"},
-			{"cline", ".cline/rules/git-by.md", "cline"},
-			{"roo", ".roo/rules/git-by.md", "roo-code"},
-			{"kilo", ".kilocode/rules/git-by.md", "kilocode"},
-			{"droid", ".factory/AGENTS.md", "droid"},
-			{"amp", ".config/amp/AGENTS.md", "amp"},
-			{"goose", ".config/goose/.goosehints", "goose"},
-			{"crush", ".config/crush/CRUSH.md", "crush"},
-			{"kiro", ".kiro/steering/git-by.md", "kiro"},
-			{"continue", ".continue/rules/git-by.md", "continue"},
-			{"trae", ".trae/user_rules.md", "trae"},
-			{"augment", ".augment/rules/git-by.md", "augment"},
-			{"qwen", ".qwen/QWEN.md", "qwen-code"},
-			{"kimi", ".kimi-code/AGENTS.md", "kimi-code"},
-			{"codebuddy", ".codebuddy/rules/git-by.md", "codebuddy"},
-			{"junie", ".junie/AGENTS.md", "junie"},
-			{"zed", ".config/zed/AGENTS.md", "zed"},
-			{"aider", ".aider/CONVENTIONS.md", "aider"},
-			{"openhands", ".openhands/microagents/git-by.md", "openhands"},
-			{"hermes", ".hermes/SOUL.md", "hermes"},
-		}
-
-		for _, exp := range expectedGlobal {
-			full := filepath.Join(home, filepath.FromSlash(exp.rel))
-			assertFileExists(t, full)
-			got := string(mustReadFile(t, full))
-			if !strings.Contains(got, "--harness "+exp.harness) {
-				t.Fatalf("agent %s (%s) missing '--harness %s':\n%s", exp.id, exp.rel, exp.harness, got)
-			}
-		}
-
-		// Auto-scan uninstall removes all 29 targets and restores pre-existing shared files byte-for-byte!
-		unSum, err := Run(Options{
-			Scope:     ScopeGlobal,
-			HomeDir:   home,
-			Uninstall: true,
-		})
-		if err != nil {
-			t.Fatalf("uninstall all harnesses failed: %v", err)
-		}
-		if unSum.ActiveCount != len(allIDs) {
-			t.Fatalf("uninstall ActiveCount = %d, want %d", unSum.ActiveCount, len(allIDs))
-		}
-		if got := mustReadFile(t, filepath.Join(home, ".copilot", "copilot-instructions.md")); !bytes.Equal(got, origCopilot) {
-			t.Fatalf("copilot-instructions.md not restored byte-for-byte")
-		}
-		if got := mustReadFile(t, filepath.Join(home, ".config", "goose", ".goosehints")); !bytes.Equal(got, origGoose) {
-			t.Fatalf(".goosehints not restored byte-for-byte")
-		}
-		if got := mustReadFile(t, filepath.Join(home, ".hermes", "SOUL.md")); !bytes.Equal(got, origHermes) {
-			t.Fatalf("SOUL.md not restored byte-for-byte")
-		}
-		for _, standalone := range []string{
-			".cline/rules/git-by.md",
-			".roo/rules/git-by.md",
-			".kilocode/rules/git-by.md",
-			".kiro/steering/git-by.md",
-			".continue/rules/git-by.md",
-			".augment/rules/git-by.md",
-			".codebuddy/rules/git-by.md",
-			".openhands/microagents/git-by.md",
-		} {
-			assertNotExists(t, filepath.Join(home, filepath.FromSlash(standalone)))
-		}
-	})
-
-	t.Run("alternate_global_paths_and_env_overrides", func(t *testing.T) {
-		t.Parallel()
-		home := t.TempDir()
-
-		// Classic Cline ~/Documents/Cline, modern Kilo ~/.config/kilo, legacy Kimi ~/.kimi,
-		// Trae directory ~/.trae/user_rules/, Junie legacy ~/.junie/guidelines.md, plus env overrides.
-		mustMkdirAll(t, filepath.Join(home, "Documents", "Cline"))
-		mustMkdirAll(t, filepath.Join(home, ".config", "kilo"))
-		mustMkdirAll(t, filepath.Join(home, ".kimi"))
-		mustMkdirAll(t, filepath.Join(home, ".trae", "user_rules"))
-		mustWriteFile(t, filepath.Join(home, ".junie", "guidelines.md"), []byte("# Junie\n"), 0o644)
-		mustMkdirAll(t, filepath.Join(home, "custom-codex"))
-		mustMkdirAll(t, filepath.Join(home, "custom-copilot"))
-		mustMkdirAll(t, filepath.Join(home, "custom-hermes"))
-		mustMkdirAll(t, filepath.Join(home, "custom-omp", "agent"))
-		mustMkdirAll(t, filepath.Join(home, "custom-pi", "agent"))
-
-		sum, err := Run(Options{
-			Scope:       ScopeGlobal,
-			HomeDir:     home,
-			PiAgentDir:  "~/custom-pi/agent",
-			OmpAgentDir: "~/custom-omp/agent",
-			CodexHome:   "~/custom-codex",
-			CopilotHome: "~/custom-copilot",
-			HermesHome:  "~/custom-hermes",
-			Agents:      []string{"cline", "kilo", "kimi", "trae", "junie", "codex", "copilot", "hermes", "omp", "pi"},
-		})
-		if err != nil {
-			t.Fatalf("alternate global paths Run failed: %v", err)
-		}
-		if sum.ActiveCount != 10 {
-			t.Fatalf("ActiveCount = %d, want 10", sum.ActiveCount)
-		}
-		assertFileExists(t, filepath.Join(home, "Documents", "Cline", "Rules", "git-by.md"))
-		assertFileExists(t, filepath.Join(home, ".config", "kilo", "AGENTS.md"))
-		assertFileExists(t, filepath.Join(home, ".kimi", "AGENTS.md"))
-		assertFileExists(t, filepath.Join(home, ".trae", "user_rules", "user_rules.md"))
-		assertFileExists(t, filepath.Join(home, ".junie", "guidelines.md"))
-		assertFileExists(t, filepath.Join(home, "custom-codex", "AGENTS.md"))
-		assertFileExists(t, filepath.Join(home, "custom-copilot", "copilot-instructions.md"))
-		assertFileExists(t, filepath.Join(home, "custom-hermes", "SOUL.md"))
-		assertFileExists(t, filepath.Join(home, "custom-omp", "agent", "APPEND_SYSTEM.md"))
-		assertFileExists(t, filepath.Join(home, "custom-pi", "agent", "APPEND_SYSTEM.md"))
-	})
-
-	t.Run("project_scope_all_dedicated_and_agents_md_mappings", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-
-		// .github/workflows existing MUST NOT falsely trigger GitHub Copilot auto-detection!
-		mustWriteFile(t, filepath.Join(root, ".github", "workflows", "ci.yml"), []byte("name: ci\n"), 0o644)
-		// Existing .kiro/steering/product.md SHOULD trigger Kiro auto-detection!
-		mustWriteFile(t, filepath.Join(root, ".kiro", "steering", "product.md"), []byte("# Product\n"), 0o644)
-
-		autoSum, err := Run(Options{Scope: ScopeProject, ProjectRoot: root})
-		if err != nil {
-			t.Fatalf("project auto Run failed: %v", err)
-		}
-		if autoSum.ActiveCount != 2 {
-			t.Fatalf("expected 2 targets (AGENTS.md + Kiro), got %d: %+v", autoSum.ActiveCount, autoSum.Results)
-		}
-		assertNotExists(t, filepath.Join(root, ".github", "copilot-instructions.md"))
-		assertFileExists(t, filepath.Join(root, ".kiro", "steering", "git-by.md"))
-
-		// Explicit dedicated project targets + single AGENTS.md-mapped target (droid).
-		expSum, err := Run(Options{
-			Scope:       ScopeProject,
-			ProjectRoot: root,
-			Agents: []string{
-				"droid", "gemini", "copilot", "cline", "roo", "kilo", "goose",
-				"crush", "continue", "trae", "augment", "qwen", "codebuddy", "junie", "zed", "aider",
-			},
-		})
-		if err != nil {
-			t.Fatalf("project explicit Run failed: %v", err)
-		}
-		if expSum.ActiveCount != 16 {
-			t.Fatalf("ActiveCount = %d, want 16", expSum.ActiveCount)
-		}
-		if !strings.Contains(string(mustReadFile(t, filepath.Join(root, "AGENTS.md"))), "--harness droid") {
-			t.Fatalf("expected --harness droid in AGENTS.md")
-		}
-		for _, rel := range []string{
-			"GEMINI.md",
-			".github/copilot-instructions.md",
-			".clinerules/git-by.md",
-			".roo/rules/git-by.md",
-			".kilocode/rules/git-by.md",
-			".goosehints",
-			"CRUSH.md",
-			".continue/rules/git-by.md",
-			".trae/rules/git-by.md",
-			".augment/rules/git-by.md",
-			"QWEN.md",
-			"CODEBUDDY.md",
-			".junie/guidelines.md",
-			".rules",
-			"CONVENTIONS.md",
-		} {
-			assertFileExists(t, filepath.Join(root, filepath.FromSlash(rel)))
-		}
-
-		// Project uninstall removes all 17 configured targets cleanly!
-		unSum, err := Run(Options{Scope: ScopeProject, ProjectRoot: root, Uninstall: true})
-		if err != nil {
-			t.Fatalf("project uninstall failed: %v", err)
-		}
-		if unSum.ActiveCount != 17 {
-			t.Fatalf("project uninstall ActiveCount = %d, want 17", unSum.ActiveCount)
-		}
-		assertNotExists(t, filepath.Join(root, ".github", "copilot-instructions.md"))
-		assertNotExists(t, filepath.Join(root, ".kiro", "steering", "git-by.md"))
-		assertFileExists(t, filepath.Join(root, ".kiro", "steering", "product.md"))
-	})
-}
-
-func TestValidationErrors(t *testing.T) {
-	t.Parallel()
-
+func TestRun_LinuxProfilesAndEnvironmentD(t *testing.T) {
 	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := filepath.Join(tmp, "bin", "git-by")
+	writeFakeExecutable(t, targetBin, "linux-bin")
 
-	if _, err := Run(Options{Scope: ScopeGlobal}); err == nil {
-		t.Fatal("expected error when HomeDir is empty for ScopeGlobal")
+	// Without zsh or fish, only shim + .profile + .bashrc + environment.d should be active.
+	opts := Options{
+		HomeDir:    home,
+		AppVersion: "2.0.0",
+		TargetBin:  targetBin,
+		LookupEnv:  makeLookup(map[string]string{"SHELL": "/bin/bash"}),
+		GOOS:       "linux",
 	}
-	if _, err := Run(Options{Scope: ScopeProject}); err == nil {
-		t.Fatal("expected error when ProjectRoot is empty for ScopeProject")
-	}
-	if _, err := Run(Options{Scope: Scope("invalid"), HomeDir: tmp}); err == nil {
-		t.Fatal("expected error for invalid Scope")
-	}
-	if _, err := Run(Options{Scope: ScopeGlobal, HomeDir: filepath.Join(tmp, "missing")}); err == nil {
-		t.Fatal("expected error when HomeDir does not exist")
-	}
-	if _, err := Run(Options{Scope: ScopeGlobal, HomeDir: tmp, Agents: []string{"bad"}}); err == nil {
-		t.Fatal("expected error for unknown agent in Run")
-	}
-	if err := RenderSummary(nil, &Summary{}, false); err == nil {
-		t.Fatal("expected error for nil writer in RenderSummary")
-	}
-}
-
-func mustMkdirAll(t *testing.T, path string) {
-	t.Helper()
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		t.Fatalf("MkdirAll(%s): %v", path, err)
-	}
-}
-
-func mustWriteFile(t *testing.T, path string, data []byte, perm os.FileMode) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatalf("MkdirAll(Dir(%s)): %v", path, err)
-	}
-	if err := os.WriteFile(path, data, perm); err != nil {
-		t.Fatalf("WriteFile(%s): %v", path, err)
-	}
-}
-
-func mustReadFile(t *testing.T, path string) []byte {
-	t.Helper()
-	data, err := os.ReadFile(path)
+	sum, err := Run(opts)
 	if err != nil {
-		t.Fatalf("ReadFile(%s): %v", path, err)
+		t.Fatalf("linux install failed: %v", err)
 	}
-	return data
-}
-
-func assertNotExists(t *testing.T, path string) {
-	t.Helper()
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("expected %s to not exist, got err=%v", path, err)
+	if sum.ActiveCount != 4 {
+		t.Fatalf("ActiveCount = %d, want 4; results=%+v", sum.ActiveCount, sum.Results)
 	}
-}
 
-func assertFileExists(t *testing.T, path string) {
-	t.Helper()
-	info, err := os.Stat(path)
+	envDPath := filepath.Join(home, ".config", "environment.d", "10-git-by.conf")
+	envDData, err := os.ReadFile(envDPath)
 	if err != nil {
-		t.Fatalf("expected file %s to exist: %v", path, err)
+		t.Fatalf("read environment.d conf: %v", err)
 	}
-	if info.IsDir() {
-		t.Fatalf("expected %s to be a file, got directory", path)
+	if !strings.Contains(string(envDData), `PATH="$HOME/.git-by/shims:$PATH"`) {
+		t.Fatalf("unexpected environment.d content:\n%s", string(envDData))
+	}
+	if _, err := os.Stat(filepath.Join(home, ".zshenv")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .zshenv skipped when zsh not detected")
+	}
+
+	// Now simulate SHELL=/usr/bin/zsh -> .zshenv should be installed.
+	opts.LookupEnv = makeLookup(map[string]string{"SHELL": "/usr/bin/zsh"})
+	sumZsh, err := Run(opts)
+	if err != nil {
+		t.Fatalf("linux zsh install failed: %v", err)
+	}
+	if sumZsh.ActiveCount != 1 {
+		t.Fatalf("expected only .zshenv added (ActiveCount=1), got %d; results=%+v", sumZsh.ActiveCount, sumZsh.Results)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".zshenv")); err != nil {
+		t.Fatalf("expected .zshenv created when SHELL=zsh")
+	}
+
+	// Uninstall removes environment.d file completely when empty.
+	opts.Uninstall = true
+	if _, err := Run(opts); err != nil {
+		t.Fatalf("linux uninstall failed: %v", err)
+	}
+	if _, err := os.Stat(envDPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty 10-git-by.conf removed on uninstall")
 	}
 }
 
-func TestRenderManagedBlock_VersionAndModels(t *testing.T) {
-	t.Parallel()
-
-	block := RenderManagedBlock("pi")
-	wantPrefix := MarkerStart + "\n<!-- git-by:version 1 -->\n"
-	if !strings.HasPrefix(block, wantPrefix) {
-		t.Fatalf("expected prefix %q, got:\n%s", wantPrefix, block)
+func TestRun_WindowsProfilesAndFlags(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(home, "Documents", "WindowsPowerShell"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	for _, wantModel := range []string{
-		"anthropic/claude-sonnet-5.5",
-		"google/gemini-4-carbon",
-		"openai/gpt-6-astra",
-	} {
-		if !strings.Contains(block, wantModel) {
-			t.Fatalf("expected README-aligned model %q in managed block:\n%s", wantModel, block)
-		}
+	targetBin := filepath.Join(tmp, "bin", "git-by.exe")
+	writeFakeExecutable(t, targetBin, "win-bin-v1")
+
+	opts := Options{
+		HomeDir:    home,
+		AppVersion: "3.0.0",
+		TargetBin:  targetBin,
+		LookupEnv:  makeLookup(map[string]string{}),
+		GOOS:       "windows",
+	}
+
+	sum, err := Run(opts)
+	if err != nil {
+		t.Fatalf("windows install failed: %v", err)
+	}
+	// shim + PowerShell 7 + WindowsPowerShell 5.1 + .bashrc + .bash_profile
+	if sum.ActiveCount != 5 {
+		t.Fatalf("ActiveCount = %d, want 5; results=%+v", sum.ActiveCount, sum.Results)
+	}
+
+	ps7Path := filepath.Join(home, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1")
+	ps7Data, err := os.ReadFile(ps7Path)
+	if err != nil {
+		t.Fatalf("read ps7 profile: %v", err)
+	}
+	if !strings.Contains(string(ps7Data), MarkerStart) || !strings.Contains(string(ps7Data), `$env:PATH`) {
+		t.Fatalf("unexpected PowerShell profile:\n%s", string(ps7Data))
+	}
+
+	// Git Bash files MUST use LF (no CRLF) so bash does not choke on \r.
+	bashrcData, err := os.ReadFile(filepath.Join(home, ".bashrc"))
+	if err != nil {
+		t.Fatalf("read .bashrc: %v", err)
+	}
+	if strings.Contains(string(bashrcData), "\r\n") {
+		t.Fatalf("Git Bash .bashrc must not contain CRLF")
+	}
+	if !strings.Contains(string(bashrcData), `"$HOME/.git-by/shims"`) {
+		t.Fatalf("expected default HOME shims path in .bashrc:\n%s", string(bashrcData))
+	}
+
+	// Validate flag conflicts.
+	if _, err := Run(Options{HomeDir: home, NoPath: true, System: true, GOOS: "windows"}); err == nil {
+		t.Fatalf("expected error combining --no-path and --system")
+	}
+	if _, err := Run(Options{HomeDir: home, System: true, GOOS: "linux"}); err == nil {
+		t.Fatalf("expected error using --system on linux")
+	}
+
+	// Test NoPath installs only shim.
+	home2 := filepath.Join(tmp, "home2")
+	noPathSum, err := Run(Options{
+		HomeDir:    home2,
+		AppVersion: "3.0.0",
+		TargetBin:  targetBin,
+		LookupEnv:  makeLookup(map[string]string{}),
+		NoPath:     true,
+		GOOS:       "windows",
+	})
+	if err != nil {
+		t.Fatalf("NoPath install failed: %v", err)
+	}
+	if len(noPathSum.Results) != 1 || noPathSum.Results[0].Kind != "shim" {
+		t.Fatalf("expected only shim result under NoPath, got %+v", noPathSum.Results)
 	}
 }
 
-func TestDiagnoseTargets(t *testing.T) {
-	t.Parallel()
+func TestWindowsRenameAside_InstallUpdateRollbackAndUninstall(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, ".git-by")
+	shimDir := filepath.Join(baseDir, "shims")
+	shimPath := filepath.Join(shimDir, "git.exe")
+	verPath := filepath.Join(baseDir, VersionFileName)
 
-	t.Run("project_missing_current_crlf_outdated_drifted", func(t *testing.T) {
-		t.Parallel()
-		root := t.TempDir()
-		agentsPath := filepath.Join(root, "AGENTS.md")
-		claudePath := filepath.Join(root, "CLAUDE.md")
+	binV1 := filepath.Join(tmp, "git-by-v1.exe")
+	binV2 := filepath.Join(tmp, "git-by-v2.exe")
+	writeFakeExecutable(t, binV1, "binary-payload-v1")
+	writeFakeExecutable(t, binV2, "binary-payload-v2-updated")
 
-		// 1. Missing standalone AGENTS.md and unconfigured CLAUDE.md.
-		mustWriteFile(t, claudePath, []byte("# Claude Rules\r\n\r\nUse go test.\r\n"), 0o644)
-		diags, err := DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
-		if err != nil {
-			t.Fatalf("DiagnoseTargets initial: %v", err)
-		}
-		if len(diags) != 2 {
-			t.Fatalf("expected 2 diagnostics, got %d", len(diags))
-		}
-		for _, d := range diags {
-			if d.Status != StatusMissing || d.ExpectedVer != TemplateVersion {
-				t.Fatalf("expected StatusMissing with ExpectedVer=%d, got %+v", TemplateVersion, d)
+	var tick int64 = 1000
+	nextNano := func() int64 {
+		tick++
+		return tick
+	}
+
+	// Step 1: Initial install with symlink disallowed (forces copy path).
+	noSymlinkFS := shimFS{
+		symlink: func(_, _ string) error { return errors.New("privilege not held") },
+		rename:  os.Rename,
+		remove:  os.Remove,
+		nowNano: nextNano,
+	}
+	res, err := installWindowsShim(noSymlinkFS, shimDir, shimPath, verPath, binV1, "1.0.0", false)
+	if err != nil {
+		t.Fatalf("initial windows shim install failed: %v", err)
+	}
+	if res.Action != ActionInstalled {
+		t.Fatalf("Action = %s, want installed", res.Action)
+	}
+
+	// Plant a stale .git.exe.old file to confirm sweep cleans it up.
+	staleOld := filepath.Join(shimDir, ".git.exe.old.stale")
+	writeFakeExecutable(t, staleOld, "old-junk")
+
+	// Step 2: Simulate active sharing lock on shimPath during upgrade to v2:
+	// - First direct rename(tmp, shimPath) fails with sharing violation.
+	// - Rename(shimPath, .git.exe.old.*) succeeds (NTFS allows renaming running .exe).
+	// - Second rename(tmp, shimPath) succeeds.
+	// - Removing the newly created .git.exe.old.* fails (still running), leaving it for next sweep.
+	directRenameBlocked := true
+	var capturedAside string
+	lockedUpgradeFS := shimFS{
+		symlink: func(_, _ string) error { return errors.New("privilege not held") },
+		rename: func(oldp, newp string) error {
+			if newp == shimPath && directRenameBlocked {
+				directRenameBlocked = false
+				return errors.New("sharing violation: target git.exe is in use")
+			}
+			if oldp == shimPath && strings.Contains(filepath.Base(newp), oldWinShimPrefix) {
+				capturedAside = newp
+			}
+			return os.Rename(oldp, newp)
+		},
+		remove: func(p string) error {
+			if p == capturedAside {
+				return errors.New("sharing violation: aside file still running")
+			}
+			return os.Remove(p)
+		},
+		nowNano: nextNano,
+	}
+
+	res2, err := installWindowsShim(lockedUpgradeFS, shimDir, shimPath, verPath, binV2, "2.0.0", false)
+	if err != nil {
+		t.Fatalf("locked upgrade via rename-aside failed: %v", err)
+	}
+	if res2.Action != ActionUpdated {
+		t.Fatalf("Action = %s, want updated", res2.Action)
+	}
+	if !strings.Contains(res2.Reason, "renamed in-use shim aside") {
+		t.Fatalf("expected rename-aside reason, got %q", res2.Reason)
+	}
+	if capturedAside == "" {
+		t.Fatalf("expected active shim to be renamed aside")
+	}
+	// Stale old file must have been swept; newly created aside still exists because remove was blocked.
+	if _, err := os.Stat(staleOld); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected stale .git.exe.old file to be swept")
+	}
+	if _, err := os.Stat(capturedAside); err != nil {
+		t.Fatalf("expected still-in-use aside file %s to remain until next sweep: %v", capturedAside, err)
+	}
+	gotPayload, err := os.ReadFile(shimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotPayload) != "binary-payload-v2-updated" {
+		t.Fatalf("shim payload = %q, want v2 payload", string(gotPayload))
+	}
+
+	// Step 3: Verify rollback if second rename(tmp, dst) fails after renaming active shim aside.
+	tmpStaged := filepath.Join(shimDir, ".git.exe.tmp.fail")
+	writeFakeExecutable(t, tmpStaged, "broken-v3")
+	renameStep := 0
+	rollbackFS := shimFS{
+		rename: func(oldp, newp string) error {
+			renameStep++
+			switch renameStep {
+			case 1:
+				// Direct rename(tmp, dst) fails.
+				return errors.New("sharing violation")
+			case 2:
+				// Rename(dst, aside) succeeds.
+				return os.Rename(oldp, newp)
+			case 3:
+				// Rename(tmp, dst) fails unexpectedly.
+				return errors.New("disk failure")
+			default:
+				// Rollback rename(aside, dst) succeeds.
+				return os.Rename(oldp, newp)
+			}
+		},
+		remove:  os.Remove,
+		nowNano: nextNano,
+	}
+	if _, err := replaceWithRenameAside(rollbackFS, tmpStaged, shimPath, shimDir); err == nil {
+		t.Fatalf("expected error from failing staged rename")
+	}
+	// Original v2 shim must be restored intact!
+	restoredPayload, err := os.ReadFile(shimPath)
+	if err != nil {
+		t.Fatalf("expected rollback to restore shimPath: %v", err)
+	}
+	if string(restoredPayload) != "binary-payload-v2-updated" {
+		t.Fatalf("rollback payload = %q, want v2", string(restoredPayload))
+	}
+	_ = os.Remove(tmpStaged)
+
+	// Step 4: Uninstall when shimPath cannot be deleted (sharing lock) must rename it aside
+	// AND sweep the previous capturedAside file.
+	lockedUninstallFS := shimFS{
+		rename: os.Rename,
+		remove: func(p string) error {
+			if p == shimPath {
+				return errors.New("sharing violation: running shim cannot be deleted")
+			}
+			return os.Remove(p)
+		},
+		nowNano: nextNano,
+	}
+	unRes, err := uninstallShim(lockedUninstallFS, shimDir, shimPath, verPath, "windows", false)
+	if err != nil {
+		t.Fatalf("locked uninstall failed: %v", err)
+	}
+	if unRes.Action != ActionRemoved {
+		t.Fatalf("uninstall Action = %s, want removed", unRes.Action)
+	}
+	if !strings.Contains(unRes.Reason, "renamed aside") {
+		t.Fatalf("expected renamed aside reason, got %q", unRes.Reason)
+	}
+	if _, err := os.Lstat(shimPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("git.exe must no longer exist at %s after locked uninstall", shimPath)
+	}
+	if _, err := os.Stat(capturedAside); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("previous aside file %s should have been swept on uninstall", capturedAside)
+	}
+}
+
+func findPOSIXShellForTest() string {
+	if runtime.GOOS == "windows" {
+		// Avoid C:\Windows\System32\bash.exe (WSL launcher) which can stall
+		// waiting on WSL VM startup; locate Git for Windows's native bash.exe.
+		if gitPath, err := exec.LookPath("git"); err == nil {
+			gitRoot := filepath.Dir(filepath.Dir(gitPath))
+			for _, rel := range []string{
+				filepath.Join(gitRoot, "bin", "bash.exe"),
+				filepath.Join(gitRoot, "usr", "bin", "bash.exe"),
+			} {
+				if _, err := os.Stat(rel); err == nil {
+					return rel
+				}
 			}
 		}
-
-		// 2. Install via Run -> both LF (AGENTS.md) and CRLF (CLAUDE.md) report StatusCurrent.
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
-			t.Fatalf("Run install: %v", err)
-		}
-		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
-		if err != nil {
-			t.Fatalf("DiagnoseTargets after Run: %v", err)
-		}
-		for _, d := range diags {
-			if d.Status != StatusCurrent || d.InstalledVer != TemplateVersion || !d.FileExists || !d.HasManagedBlock {
-				t.Fatalf("expected StatusCurrent after Run, got %+v", d)
+		for _, cand := range []string{
+			`C:\Program Files\Git\bin\bash.exe`,
+			`C:\Program Files\Git\usr\bin\bash.exe`,
+		} {
+			if _, err := os.Stat(cand); err == nil {
+				return cand
 			}
 		}
+		return ""
+	}
+	if p, err := exec.LookPath("bash"); err == nil {
+		return p
+	}
+	if p, err := exec.LookPath("sh"); err == nil {
+		return p
+	}
+	return ""
+}
 
-		// Verify CLAUDE.md retained CRLF line endings while still diagnosing as StatusCurrent.
-		if !bytes.Contains(mustReadFile(t, claudePath), []byte("\r\n")) {
-			t.Fatalf("expected CLAUDE.md to retain CRLF")
+func TestPOSIXProfileBlock_PathHelperRePromotion(t *testing.T) {
+	bashPath := findPOSIXShellForTest()
+	if bashPath == "" {
+		t.Skip("POSIX shell not available for live path_helper re-promotion test")
+	}
+
+	block := renderProfileBlock(profilePOSIX, "/fake/home/.git-by/shims", true, "darwin")
+	// Simulate macOS login shell:
+	// 1. ~/.zshenv prepends $HOME/.git-by/shims
+	// 2. /etc/zprofile runs path_helper, demoting $HOME/.git-by/shims behind /usr/local/bin:/usr/bin:/bin
+	// 3. ~/.zprofile runs our block -> must re-promote to index 0 with zero duplicates
+	// 4. ~/.zshrc runs our block -> must remain idempotent
+	script := strings.Join([]string{
+		`set -e`,
+		`HOME="/tmp/gitby-test-home"`,
+		`PATH="/usr/bin:/bin"`,
+		block,
+		`# Simulate macOS /etc/zprofile path_helper demoting shims behind system paths + duplicate`,
+		`PATH="/usr/local/bin:/usr/bin:/bin:${HOME}/.git-by/shims:/sbin:${HOME}/.git-by/shims"`,
+		block,
+		`# Simulate ~/.zshrc running the same block again`,
+		block,
+		`printf '%s' "$PATH"`,
+	}, "\n")
+
+	cmd := exec.Command(bashPath, "-c", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash execution failed: %v\noutput: %s", err, string(out))
+	}
+
+	want := "/tmp/gitby-test-home/.git-by/shims:/usr/local/bin:/usr/bin:/bin:/sbin"
+	if got := string(out); got != want {
+		t.Fatalf("PATH after path_helper re-promotion =\n  %q\nwant:\n  %q", got, want)
+	}
+
+	// Also verify empty initial PATH produces no trailing colon.
+	emptyScript := strings.Join([]string{
+		`set -e`,
+		`HOME="/tmp/gitby-test-home"`,
+		`PATH=""`,
+		block,
+		`printf '%s' "$PATH"`,
+	}, "\n")
+	outEmpty, err := exec.Command(bashPath, "-c", emptyScript).CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash empty PATH failed: %v\noutput: %s", err, string(outEmpty))
+	}
+	if got, want := string(outEmpty), "/tmp/gitby-test-home/.git-by/shims"; got != want {
+		t.Fatalf("empty PATH result = %q, want %q", got, want)
+	}
+}
+
+func TestPowerShellProfileBlock_LiveExecution(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("PowerShell profile execution test runs on Windows")
+	}
+	pwshPath, err := exec.LookPath("pwsh")
+	if err != nil {
+		pwshPath, err = exec.LookPath("powershell")
+	}
+	if err != nil {
+		t.Skip("pwsh/powershell not available")
+	}
+
+	realHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatalf("UserHomeDir: %v", err)
+	}
+	wantShim := filepath.Join(realHome, ".git-by", "shims")
+	// Put a case-variant + trailing-backslash duplicate after Git\cmd to prove
+	// the profile block deduplicates and promotes shimDir to index 0.
+	demotedEntry := strings.ToLower(wantShim) + `\`
+
+	block := renderProfileBlock(profilePowerShell, wantShim, true, "windows")
+	script := strings.Join([]string{
+		`$env:PATH = 'C:\Program Files\Git\cmd;C:\Windows\System32;' + ` + psSingleQuote(demotedEntry) + ` + ';C:\Tools'`,
+		block,
+		block, // run twice to verify idempotency
+		`Write-Output $env:PATH`,
+	}, "\n")
+
+	cmd := exec.Command(pwshPath, "-NoProfile", "-NonInteractive", "-Command", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("pwsh execution failed: %v\noutput: %s", err, string(out))
+	}
+
+	got := strings.TrimSpace(string(out))
+	want := wantShim + `;C:\Program Files\Git\cmd;C:\Windows\System32;C:\Tools`
+	if got != want {
+		t.Fatalf("PowerShell PATH =\n  %q\nwant:\n  %q", got, want)
+	}
+}
+
+func TestWindowsPathHelpers_PreserveUnexpandedTokens(t *testing.T) {
+	raw := `%SystemRoot%\system32;%SystemRoot%;C:\Program Files\Git\cmd`
+	shimDir := `C:\Users\alice\.git-by\shims`
+
+	updated, changed := PrependWindowsPath(raw, shimDir)
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+	want := shimDir + ";" + raw
+	if updated != want {
+		t.Fatalf("PrependWindowsPath =\n  %q\nwant:\n  %q", updated, want)
+	}
+	if !strings.Contains(updated, `%SystemRoot%\system32`) {
+		t.Fatalf("must preserve unexpanded %%SystemRoot%% token")
+	}
+
+	// Idempotent when already first and unique.
+	if _, changed := PrependWindowsPath(updated, shimDir); changed {
+		t.Fatalf("expected changed=false when already first")
+	}
+
+	// Re-promotes and deduplicates case-insensitively with trailing backslash.
+	demoted := `%SystemRoot%\system32;c:\users\alice\.git-by\shims\;C:\Program Files\Git\cmd;C:\Users\Alice\.git-by\shims`
+	repromoted, changed := PrependWindowsPath(demoted, shimDir)
+	if !changed {
+		t.Fatalf("expected changed=true for demoted entry")
+	}
+	wantRepromoted := shimDir + `;%SystemRoot%\system32;C:\Program Files\Git\cmd`
+	if repromoted != wantRepromoted {
+		t.Fatalf("repromoted = %q, want %q", repromoted, wantRepromoted)
+	}
+
+	// Remove cleanly restores without expanding %SystemRoot%.
+	removed, changed := RemoveWindowsPath(repromoted, shimDir)
+	if !changed {
+		t.Fatalf("expected changed=true on remove")
+	}
+	if removed != `%SystemRoot%\system32;C:\Program Files\Git\cmd` {
+		t.Fatalf("removed = %q", removed)
+	}
+	if _, changed := RemoveWindowsPath(removed, shimDir); changed {
+		t.Fatalf("expected changed=false on second remove")
+	}
+}
+
+func TestDiagnose(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	gitByDir := filepath.Join(tmp, "git-by-bin")
+	realGitDir := filepath.Join(tmp, "real-git-bin")
+
+	gitByBin := filepath.Join(gitByDir, "git-by.exe")
+	realGitBin := filepath.Join(realGitDir, "git.exe")
+	writeFakeExecutable(t, gitByBin, "git-by-v1")
+	writeFakeExecutable(t, realGitBin, "real-git")
+
+	// Install shim and profiles for windows.
+	if _, err := Run(Options{
+		HomeDir:    home,
+		AppVersion: "1.5.0",
+		TargetBin:  gitByBin,
+		LookupEnv:  makeLookup(map[string]string{}),
+		GOOS:       "windows",
+	}); err != nil {
+		t.Fatalf("Run install failed: %v", err)
+	}
+
+	shimDir := ShimDir(home, nil)
+
+	t.Run("active healthy environment", func(t *testing.T) {
+		env := map[string]string{
+			"PATH": strings.Join([]string{shimDir, gitByDir, realGitDir}, ";"),
+		}
+		diag := Diagnose(DiagnoseOptions{
+			HomeDir:    home,
+			AppVersion: "1.5.0",
+			LookupEnv:  makeLookup(env),
+			SelfExe:    gitByBin,
+			GOOS:       "windows",
+		})
+		if !diag.GitByInPath || !strings.EqualFold(filepath.Clean(diag.GitByPath), filepath.Clean(gitByBin)) {
+			t.Fatalf("unexpected GitByInPath=%v path=%q", diag.GitByInPath, diag.GitByPath)
+		}
+		if !diag.ShimExists || !diag.ShimRunnable {
+			t.Fatalf("expected ShimExists && ShimRunnable, got %+v", diag)
+		}
+		if !diag.VersionMatch || diag.InstalledVersion != "1.5.0" {
+			t.Fatalf("expected VersionMatch=true (1.5.0), got match=%v installed=%q", diag.VersionMatch, diag.InstalledVersion)
+		}
+		if !diag.ShimDirInPath || !diag.ActiveInCurrentShell || diag.ShadowedBySystemGit {
+			t.Fatalf("expected active shim in PATH, got %+v", diag)
+		}
+		if !strings.EqualFold(filepath.Clean(diag.RealGitPath), filepath.Clean(realGitBin)) {
+			t.Fatalf("RealGitPath = %q, want %q (err=%q)", diag.RealGitPath, realGitBin, diag.RealGitError)
 		}
 
-		// 3. Legacy unversioned block reports StatusOutdated (v0 < v1) and upgrades cleanly via Run.
-		legacyAgents := strings.Join([]string{
-			MarkerStart,
-			"## Legacy git-by block",
-			"Old instructions",
-			MarkerEnd,
-			"",
-		}, "\n")
-		mustWriteFile(t, agentsPath, []byte(legacyAgents), 0o644)
-
-		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root, Agents: []string{"codex"}})
-		if err != nil {
-			t.Fatalf("DiagnoseTargets legacy: %v", err)
+		configuredCount := 0
+		for _, p := range diag.Profiles {
+			if p.Configured {
+				configuredCount++
+			}
 		}
-		if len(diags) != 1 || diags[0].Status != StatusOutdated || diags[0].InstalledVer != 0 {
-			t.Fatalf("expected StatusOutdated InstalledVer=0 for legacy block, got %+v", diags)
-		}
-
-		if _, err := Run(Options{Scope: ScopeProject, ProjectRoot: root}); err != nil {
-			t.Fatalf("Run upgrade legacy: %v", err)
-		}
-		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
-		if err != nil {
-			t.Fatalf("DiagnoseTargets after upgrade: %v", err)
-		}
-		if diags[0].Status != StatusCurrent || diags[0].InstalledVer != TemplateVersion {
-			t.Fatalf("expected legacy block upgraded to StatusCurrent, got %+v", diags[0])
-		}
-
-		// 4. Drifted content at current version reports StatusDrifted.
-		drifted := strings.Replace(string(mustReadFile(t, agentsPath)), "NEVER run plain `git commit`", "USER EDITED RULE", 1)
-		mustWriteFile(t, agentsPath, []byte(drifted), 0o644)
-
-		diags, err = DiagnoseTargets(Options{Scope: ScopeProject, ProjectRoot: root})
-		if err != nil {
-			t.Fatalf("DiagnoseTargets drifted: %v", err)
-		}
-		if diags[0].Status != StatusDrifted || diags[0].InstalledVer != TemplateVersion {
-			t.Fatalf("expected StatusDrifted with InstalledVer=%d, got %+v", TemplateVersion, diags[0])
+		if configuredCount < 3 {
+			t.Fatalf("expected at least 3 configured windows profiles, got %+v", diag.Profiles)
 		}
 	})
 
-	t.Run("global_does_not_create_missing_dirs", func(t *testing.T) {
-		t.Parallel()
-		home := t.TempDir()
-		mustMkdirAll(t, filepath.Join(home, ".claude"))
-
-		diags, err := DiagnoseTargets(Options{
-			Scope:             ScopeGlobal,
-			HomeDir:           home,
-			Agents:            []string{"claude", "codex"},
-			CreateMissingDirs: true,
+	t.Run("shadowed by system git and version mismatch", func(t *testing.T) {
+		env := map[string]string{
+			"PATH": strings.Join([]string{realGitDir, shimDir, gitByDir}, ";"),
+		}
+		diag := Diagnose(DiagnoseOptions{
+			HomeDir:    home,
+			AppVersion: "2.0.0",
+			LookupEnv:  makeLookup(env),
+			SelfExe:    gitByBin,
+			GOOS:       "windows",
 		})
-		if err != nil {
-			t.Fatalf("DiagnoseTargets global: %v", err)
+		if diag.ActiveInCurrentShell {
+			t.Fatalf("expected ActiveInCurrentShell=false when system git precedes shimDir")
 		}
-		if len(diags) != 2 {
-			t.Fatalf("expected 2 global diagnostics, got %d", len(diags))
+		if !diag.ShadowedBySystemGit {
+			t.Fatalf("expected ShadowedBySystemGit=true")
 		}
-		if diags[0].Status != StatusMissing || diags[1].Status != StatusMissing {
-			t.Fatalf("expected both missing, got %+v", diags)
+		if !strings.EqualFold(filepath.Clean(diag.FirstGitInPath), filepath.Clean(realGitBin)) {
+			t.Fatalf("FirstGitInPath = %q, want %q", diag.FirstGitInPath, realGitBin)
 		}
-		assertNotExists(t, filepath.Join(home, ".codex"))
-		assertNotExists(t, filepath.Join(home, ".claude", "rules"))
+		if diag.VersionMatch {
+			t.Fatalf("expected VersionMatch=false for app 2.0.0 vs installed 1.5.0")
+		}
 	})
 }

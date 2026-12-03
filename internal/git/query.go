@@ -97,7 +97,7 @@ func (r *Repo) ConfigGet(global bool, key string) (string, error) {
 	if trimmedKey == "" {
 		return "", errors.New("git: config key cannot be empty")
 	}
-	return gitConfigGetWithEnv(r.WorkDir, global, trimmedKey, r.LookupEnv)
+	return gitConfigGetWithEnv(r.gitBin(), r.WorkDir, r.repoPrefixArgs(), global, trimmedKey, r.LookupEnv)
 }
 
 // ConfigBool reads a local repository Git config boolean (true/yes/on/1 or false/no/off/0).
@@ -111,7 +111,8 @@ func (r *Repo) ConfigBool(key string) (val bool, isSet bool, err error) {
 		return false, false, errors.New("git: config key cannot be empty")
 	}
 
-	raw, set, err := gitConfigGetWithEnvRaw(r.WorkDir, false, trimmedKey, r.LookupEnv)
+	prefixArgs := r.repoPrefixArgs()
+	raw, set, err := gitConfigGetWithEnvRaw(r.gitBin(), r.WorkDir, prefixArgs, false, trimmedKey, r.LookupEnv)
 	if err != nil {
 		return false, false, err
 	}
@@ -126,7 +127,7 @@ func (r *Repo) ConfigBool(key string) (val bool, isSet bool, err error) {
 		return false, true, nil
 	case "":
 		if raw == "" {
-			boolVal, boolSet, boolErr := gitConfigGetBoolWithEnvRaw(r.WorkDir, false, trimmedKey, r.LookupEnv)
+			boolVal, boolSet, boolErr := gitConfigGetBoolWithEnvRaw(r.gitBin(), r.WorkDir, prefixArgs, false, trimmedKey, r.LookupEnv)
 			if boolErr == nil && boolSet && strings.EqualFold(strings.TrimSpace(boolVal), "true") {
 				return true, true, nil
 			}
@@ -152,7 +153,9 @@ func (r *Repo) StreamLog(opts LogQueryOptions, fn func(CommitLogEntry) error) er
 	allPaths = append(allPaths, postDashPaths...)
 	allPaths = append(allPaths, opts.Paths...)
 
-	args := make([]string, 0, 12+len(preDashArgs)+len(allPaths))
+	prefixArgs := r.repoPrefixArgs()
+	args := make([]string, 0, len(prefixArgs)+12+len(preDashArgs)+len(allPaths))
+	args = append(args, prefixArgs...)
 	args = append(args, "--no-pager", "log", "--no-ext-diff")
 	if opts.NoMerges {
 		args = append(args, "--no-merges")
@@ -185,9 +188,9 @@ func (r *Repo) StreamLog(opts LogQueryOptions, fn func(CommitLogEntry) error) er
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd := exec.CommandContext(ctx, r.gitBin(), args...)
 	cmd.Dir = r.WorkDir
-	cmd.Env = gitEnv(r.LookupEnv)
+	cmd.Env = gitQueryEnv(r.LookupEnv)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -240,7 +243,9 @@ func (r *Repo) BlameFile(opts BlameOptions) ([]BlameLine, error) {
 		return nil, errors.New("git: blame file path cannot be empty")
 	}
 
-	args := make([]string, 0, 8+len(opts.ExtraArgs)+len(opts.LineRanges)*2)
+	prefixArgs := r.repoPrefixArgs()
+	args := make([]string, 0, len(prefixArgs)+8+len(opts.ExtraArgs)+len(opts.LineRanges)*2)
+	args = append(args, prefixArgs...)
 	args = append(args, "--no-pager", "blame", "--porcelain")
 	args = append(args, opts.ExtraArgs...)
 	for _, lr := range opts.LineRanges {
@@ -256,9 +261,9 @@ func (r *Repo) BlameFile(opts BlameOptions) ([]BlameLine, error) {
 	}
 	args = append(args, "--", filePath)
 
-	cmd := exec.Command("git", args...)
+	cmd := exec.Command(r.gitBin(), args...)
 	cmd.Dir = r.WorkDir
-	cmd.Env = gitEnv(r.LookupEnv)
+	cmd.Env = gitQueryEnv(r.LookupEnv)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -335,9 +340,10 @@ func (r *Repo) batchResolveCommitAttribution(shas []string) (map[string]resolved
 		return nil, nil
 	}
 
-	cmd := exec.Command("git", "--no-pager", "log", "--no-walk=unsorted", "--stdin", "--format="+logFormat)
+	args := appendPrefix(r.repoPrefixArgs(), "--no-pager", "log", "--no-walk=unsorted", "--stdin", "--format="+logFormat)
+	cmd := exec.Command(r.gitBin(), args...)
 	cmd.Dir = r.WorkDir
-	cmd.Env = gitEnv(r.LookupEnv)
+	cmd.Env = gitQueryEnv(r.LookupEnv)
 	cmd.Stdin = strings.NewReader(strings.Join(shas, "\n") + "\n")
 
 	stdout, err := cmd.StdoutPipe()

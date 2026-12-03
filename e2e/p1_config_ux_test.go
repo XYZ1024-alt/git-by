@@ -577,7 +577,7 @@ func TestF12_Unset_Tier2(t *testing.T) {
 var completionExpectedSubcommands = []string{
 	"set", "unset", "status", "clear", "commit",
 	"blame", "log", "check", "doctor", "stats",
-	"setup", "hook", "completion",
+	"setup", "completion",
 }
 
 func assertCompletionScriptInvariants(t *testing.T, shell, script string) {
@@ -593,14 +593,19 @@ func assertCompletionScriptInvariants(t *testing.T, shell, script string) {
 			t.Errorf("%s completion script missing subcommand %q", shell, sub)
 		}
 	}
+	for _, removed := range []string{"harness-hook", "init-skill", "--with-hooks", "--agent"} {
+		if strings.Contains(script, removed) {
+			t.Errorf("%s completion script still contains removed token %q", shell, removed)
+		}
+	}
 	for _, role := range []string{"orch", "plan", "impl", "rev", "commit"} {
 		if !strings.Contains(script, role) {
 			t.Errorf("%s completion script missing role alias %q", shell, role)
 		}
 	}
-	for _, agent := range []string{"claude", "cursor", "pi", "agy"} {
-		if !strings.Contains(script, agent) {
-			t.Errorf("%s completion script missing agent ID %q", shell, agent)
+	for _, setupFlag := range []string{"no-path", "system", "uninstall", "dry-run"} {
+		if !strings.Contains(script, setupFlag) {
+			t.Errorf("%s completion script missing setup flag %q", shell, setupFlag)
 		}
 	}
 }

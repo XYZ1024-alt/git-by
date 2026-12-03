@@ -4,227 +4,139 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"strings"
 
-	"github.com/XYZ1024-alt/git-by/internal/git"
 	"github.com/XYZ1024-alt/git-by/internal/setup"
 )
 
-func (a *App) interactiveTTY() bool {
-	if a.isTTY != nil {
-		return a.isTTY()
-	}
-	return setup.IsTerminal(a.stdin) && setup.IsTerminal(a.stdout)
-}
-
 func (a *App) cmdSetup(args []string) int {
 	var (
-		hasGlobal  bool
-		hasProject bool
-		rawAgents  []string
-		withHooks  bool
-		uninstall  bool
-		dryRun     bool
-		noColor    bool
-		yes        bool
+		noPath    bool
+		system    bool
+		uninstall bool
+		dryRun    bool
+		noColor   bool
 	)
 
-	for i := 0; i < len(args); i++ {
-		tok := args[i]
-		switch {
-		case tok == "-h" || tok == "--help":
+	for _, tok := range args {
+		switch tok {
+		case "-h", "--help":
 			a.printSetupHelp(a.stdout)
 			return 0
-		case tok == "--global":
-			hasGlobal = true
-		case tok == "--project":
-			hasProject = true
-		case tok == "--with-hooks" || tok == "--native-hooks":
-			withHooks = true
-		case tok == "--uninstall" || tok == "--remove":
+		case "--no-path":
+			noPath = true
+		case "--system":
+			system = true
+		case "--uninstall", "--remove":
 			uninstall = true
-		case tok == "--dry-run":
+		case "--dry-run":
 			dryRun = true
-		case tok == "--no-color":
+		case "--no-color":
 			noColor = true
-		case tok == "-y" || tok == "--yes":
-			yes = true
-		case tok == "--agent":
-			if i+1 >= len(args) {
-				fmt.Fprintln(a.stderr, "git-by setup: --agent requires a value")
-				return 1
-			}
-			i++
-			val := strings.TrimSpace(args[i])
-			if val == "" {
-				fmt.Fprintln(a.stderr, "git-by setup: --agent requires a non-empty value")
-				return 1
-			}
-			rawAgents = append(rawAgents, val)
-		case strings.HasPrefix(tok, "--agent="):
-			val := strings.TrimSpace(strings.TrimPrefix(tok, "--agent="))
-			if val == "" {
-				fmt.Fprintln(a.stderr, "git-by setup: --agent requires a non-empty value")
-				return 1
-			}
-			rawAgents = append(rawAgents, val)
 		default:
 			fmt.Fprintf(a.stderr, "git-by setup: unknown argument %q\n", tok)
 			return 1
 		}
 	}
 
-	if hasGlobal && hasProject {
-		fmt.Fprintln(a.stderr, "git-by setup: cannot combine --global and --project")
-		return 1
-	}
-
-	var agents []string
-	if len(rawAgents) > 0 {
-		var err error
-		agents, err = setup.ParseAgents(rawAgents)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by setup: %v\n", err)
-			return 1
-		}
-	}
-
-	opts := setup.Options{
-		Scope:       setup.ScopeGlobal,
-		Agents:      agents,
-		NativeHooks: withHooks,
-		Uninstall:   uninstall,
-		DryRun:      dryRun,
-	}
-
-	if hasProject {
-		opts.Scope = setup.ScopeProject
-		repo, err := git.Discover(a.workDir)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by setup: not inside a git repository: %v\n", err)
-			return 1
-		}
-		projectRoot := strings.TrimSpace(repo.TopLevel)
-		if projectRoot == "" {
-			projectRoot = repo.WorkDir
-		}
-		opts.ProjectRoot = projectRoot
-	} else {
-		homeDir, err := a.resolveHomeDir()
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by setup: failed to resolve home directory: %v\n", err)
-			return 1
-		}
-		opts.HomeDir = homeDir
-		if a.lookupEnv != nil {
-			envTrim := func(key string) string {
-				if v, ok := a.lookupEnv(key); ok {
-					return strings.TrimSpace(v)
-				}
-				return ""
-			}
-			opts.DSHHome = envTrim("DSH_HOME")
-			opts.XDGConfigHome = envTrim("XDG_CONFIG_HOME")
-			opts.PiAgentDir = envTrim("PI_CODING_AGENT_DIR")
-			opts.OmpAgentDir = envTrim("OMP_CODING_AGENT_DIR")
-			opts.CodexHome = envTrim("CODEX_HOME")
-			opts.CopilotHome = envTrim("COPILOT_HOME")
-			opts.ClineDir = envTrim("CLINE_DIR")
-			opts.KimiHome = envTrim("KIMI_CODE_HOME")
-			opts.HermesHome = envTrim("HERMES_HOME")
-		}
-	}
-
-	useColor := a.useColor(noColor)
-
-	if !yes && len(rawAgents) == 0 && a.interactiveTTY() {
-		items, err := setup.DiscoverPickerItems(opts)
-		if err != nil {
-			fmt.Fprintf(a.stderr, "git-by setup: %v\n", err)
-			return 1
-		}
-		selected, err := setup.RunPicker(setup.PickerConfig{
-			In:        a.stdin,
-			Out:       a.stdout,
-			Scope:     opts.Scope,
-			Uninstall: opts.Uninstall,
-			DryRun:    opts.DryRun,
-			Color:     useColor,
-			RawMode:   a.rawMode,
-		}, items)
-		if err != nil {
-			if errors.Is(err, setup.ErrInterrupted) {
-				fmt.Fprintln(a.stdout, "Setup cancelled; nothing changed.")
-				return 130
-			}
-			if errors.Is(err, setup.ErrCancelled) {
-				fmt.Fprintln(a.stdout, "Setup cancelled; nothing changed.")
-				return 0
-			}
-			fmt.Fprintf(a.stderr, "git-by setup: %v\n", err)
-			return 1
-		}
-		if len(selected) == 0 {
-			fmt.Fprintln(a.stdout, "No agents selected; nothing changed.")
-			return 0
-		}
-		opts.SelectedTargets = selected
-		opts.CreateMissingDirs = !opts.Uninstall
-	}
-
-	summary, err := setup.Run(opts)
+	homeDir, err := a.resolveHomeDir()
 	if err != nil {
+		fmt.Fprintf(a.stderr, "git-by setup: failed to resolve home directory: %v\n", err)
+		return 1
+	}
+
+	summary, err := setup.Run(setup.Options{
+		HomeDir:    homeDir,
+		AppVersion: version,
+		LookupEnv:  a.envLookup(),
+		NoPath:     noPath,
+		System:     system,
+		Uninstall:  uninstall,
+		DryRun:     dryRun,
+	})
+	if err != nil {
+		if errors.Is(err, setup.ErrAccessDenied) {
+			fmt.Fprintf(a.stderr, "git-by setup: %v (re-run in an elevated Administrator terminal for --system, or run 'git by setup' without --system to configure user shell profiles)\n", err)
+			return 1
+		}
 		fmt.Fprintf(a.stderr, "git-by setup: %v\n", err)
 		return 1
 	}
 
-	if err := setup.RenderSummary(a.stdout, summary, useColor); err != nil {
-		fmt.Fprintf(a.stderr, "git-by setup: %v\n", err)
-		return 1
-	}
+	a.renderSetupSummary(summary, noPath, a.useColor(noColor))
 	return 0
 }
 
-func (a *App) resolveHomeDir() (string, error) {
-	if a.lookupEnv != nil {
-		if h, ok := a.lookupEnv("HOME"); ok && strings.TrimSpace(h) != "" {
-			return strings.TrimSpace(h), nil
+func (a *App) renderSetupSummary(summary setup.Summary, noPath bool, useColor bool) {
+	p := ansiPalette{enabled: useColor}
+	border := p.dim("──────────────────────────────────────────────────────────────────")
+
+	title := "git-by PATH Shim Setup"
+	if summary.Uninstall {
+		title = "git-by PATH Shim Uninstall"
+	}
+	if summary.DryRun {
+		title += " (dry-run)"
+	}
+
+	fmt.Fprintf(a.stdout, "%s %s\n", p.boldCyan("╭─"), p.boldCyan(title))
+	fmt.Fprintf(a.stdout, "%s\n", border)
+	fmt.Fprintf(a.stdout, "  %-12s %s\n", p.dim("Shim"), summary.ShimPath)
+	if summary.TargetBin != "" {
+		fmt.Fprintf(a.stdout, "  %-12s %s\n", p.dim("Target"), summary.TargetBin)
+	}
+	fmt.Fprintf(a.stdout, "\n")
+
+	for _, res := range summary.Results {
+		var tag string
+		switch res.Action {
+		case setup.ActionInstalled:
+			tag = p.boldGreen("[installed]")
+		case setup.ActionUpdated:
+			tag = p.cyan("[updated]  ")
+		case setup.ActionRemoved:
+			tag = p.yellow("[removed]  ")
+		default:
+			tag = p.dim("[skipped]  ")
 		}
-		if h, ok := a.lookupEnv("USERPROFILE"); ok && strings.TrimSpace(h) != "" {
-			return strings.TrimSpace(h), nil
+		line := fmt.Sprintf("  %s %-20s %s", tag, res.Name, res.Path)
+		if res.Reason != "" {
+			line += " " + p.dim("("+res.Reason+")")
 		}
+		fmt.Fprintln(a.stdout, line)
 	}
-	h, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
+
+	fmt.Fprintf(a.stdout, "%s\n", border)
+	if summary.DryRun {
+		fmt.Fprintf(a.stdout, "%s Dry-run complete (%d planned change(s); no files modified).\n", p.cyan("•"), summary.ActiveCount)
+		return
 	}
-	if strings.TrimSpace(h) == "" {
-		return "", fmt.Errorf("home directory is empty")
+	if summary.Uninstall {
+		fmt.Fprintf(a.stdout, "%s Uninstall complete. Run 'hash -r' or restart your terminal/IDE.\n", p.boldGreen("✓"))
+		return
 	}
-	return strings.TrimSpace(h), nil
+	if noPath {
+		fmt.Fprintf(a.stdout, "%s Shim ready. Prepend %s to your PATH manually, then run 'hash -r' or restart your terminal/IDE.\n", p.boldGreen("✓"), summary.ShimDir)
+		return
+	}
+	if summary.GOOS == "windows" {
+		fmt.Fprintf(a.stdout, "%s Shim ready. Restart your terminal/IDE (or run '. $PROFILE' in PowerShell / 'hash -r' in Git Bash) to activate.\n", p.boldGreen("✓"))
+		return
+	}
+	fmt.Fprintf(a.stdout, "%s Shim ready. Run 'hash -r' (or restart your terminal/IDE) to activate.\n", p.boldGreen("✓"))
 }
 
 func (a *App) printSetupHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  git by setup [--global | --project] [--agent <names>] [--with-hooks] [-y | --yes] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
+  git by setup [--no-path] [--system] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
 
-Configures managed git-by provenance rules across AI coding agents. In an interactive
-terminal, opens a multi-select agent picker (Space to toggle, Enter to confirm) with
-detected agents pre-selected; in non-TTY pipelines or with --yes / --agent, runs
-non-interactively without creating directories for uninstalled tools.
+Installs, updates, or removes the ~/.git-by/shims/git PATH wrapper and configures
+your shell profiles so plain 'git commit' automatically attributes AI sessions
+with zero repository hooks or agent prompt files.
 
 Flags:
-  --global             Configure global user-level agent rules (default)
-  --project            Configure repository-level rules (AGENTS.md + project rule files)
-  --agent <names>      Target specific agent(s), repeatable or comma-separated:
-                       agy, pi, claude, codex, opencode, dsh, cursor, windsurf,
-                       omp, gemini, copilot, cline, roo, kilo, droid, amp, goose,
-                       crush, kiro, continue, trae, augment, qwen, kimi,
-                       codebuddy, junie, zed, aider, openhands, hermes
-  --with-hooks         Install/remove deterministic native harness hooks and extensions
-  -y, --yes            Skip interactive picker and auto-configure detected targets
-  --uninstall          Remove managed git-by rule blocks and delete standalone rule files
+  --no-path            Install or remove only the shim binary without editing shell profiles
+  --system             Windows only: also prepend/remove the shim dir in Machine PATH (requires Administrator)
+  --uninstall          Remove the shim binary and managed shell profile PATH blocks
   --remove             Alias for --uninstall
   --dry-run            Preview planned changes without writing to disk
   --no-color           Disable ANSI colors in output

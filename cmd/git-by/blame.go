@@ -153,12 +153,11 @@ func (a *App) cmdBlame(args []string) int {
 		return 0
 	}
 
-	repo, err := git.Discover(a.workDir)
+	repo, err := a.discoverRepo()
 	if err != nil {
 		fmt.Fprintf(a.stderr, "git-by blame: %v\n", err)
 		return 1
 	}
-	repo.LookupEnv = a.lookupEnv
 
 	lines, err := repo.BlameFile(opts.blameOpts)
 	if err != nil {

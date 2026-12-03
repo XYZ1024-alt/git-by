@@ -1,0 +1,426 @@
+package probe
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func mustWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestSessionAdaptersMultiSessionIsolationAndLargeToolResult(t *testing.T) {
+	t.Run("claude multi-session isolation and >128KiB tool_result reverse scan", func(t *testing.T) {
+		home := t.TempDir()
+		projDir := filepath.Join(home, ".claude", "projects", "my-repo")
+
+		// Session A: newer file with opus (MUST NOT be read when session B is active).
+		sessAPath := filepath.Join(projDir, "11111111-1111-1111-1111-111111111111.jsonl")
+		mustWriteFile(t, sessAPath, `{"type":"assistant","version":"2.0.0","message":{"model":"claude-opus-4-6"}}`+"\n")
+
+		// Session B: older file with >128 KiB tool_result after assistant line + synthetic line.
+		sessBPath := filepath.Join(projDir, "22222222-2222-2222-2222-222222222222.jsonl")
+		hugeBlob := strings.Repeat("x", 200*1024) + `\"model\":\"fake-inside-tool-result\"` + strings.Repeat("y", 20*1024)
+		var b strings.Builder
+		b.WriteString(`{"type":"assistant","version":"1.0.51","message":{"model":"claude-haiku-4-5-20251001"}}` + "\n")
+		b.WriteString(`{"type":"user","content":"` + hugeBlob + `"}` + "\n")
+		b.WriteString(`{"type":"assistant","message":{"model":"<synthetic>"}}` + "\n")
+		b.WriteString(`{"type":"progress","status":"done"}` + "\n")
+		mustWriteFile(t, sessBPath, b.String())
+
+		// Explicitly make Session A newer than Session B to verify mtime is never used.
+		oldTime := time.Now().Add(-1 * time.Hour)
+		_ = os.Chtimes(sessBPath, oldTime, oldTime)
+
+		res := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"CLAUDECODE":             "1",
+				"CLAUDE_CODE_SESSION_ID": "22222222-2222-2222-2222-222222222222",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if !res.Detected {
+			t.Fatal("expected detection")
+		}
+		if res.Harness != "claude-code@1.0.51" {
+			t.Errorf("Harness = %q, want claude-code@1.0.51", res.Harness)
+		}
+		if res.Model != "anthropic/claude-haiku-4-5-20251001" {
+			t.Errorf("Model = %q, want anthropic/claude-haiku-4-5-20251001", res.Model)
+		}
+		if res.ModelSource != "session:CLAUDE_CODE_SESSION_ID" {
+			t.Errorf("ModelSource = %q, want session:CLAUDE_CODE_SESSION_ID", res.ModelSource)
+		}
+
+		// When CLAUDE_CODE_SESSION_ID is absent, NEVER scan projects dir by mtime.
+		resNoID := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"CLAUDECODE": "1",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if !resNoID.Detected || resNoID.Harness != "claude-code" || resNoID.Model != "" {
+			t.Fatalf("without session ID must fall back to harness-only, got %+v", resNoID)
+		}
+
+		// Path traversal / wildcard session ID must be rejected.
+		for _, badID := range []string{"*", "../11111111-1111-1111-1111-111111111111", "a/b", `a\b`} {
+			resBad := Detect(Options{
+				HomeDir: home,
+				LookupEnv: envMap(map[string]string{
+					"CLAUDECODE":             "1",
+					"CLAUDE_CODE_SESSION_ID": badID,
+				}),
+				ProcessChain: []ProcessInfo{},
+			})
+			if resBad.Model != "" {
+				t.Errorf("unsafe session ID %q unexpectedly resolved model %q", badID, resBad.Model)
+			}
+		}
+	})
+
+	t.Run("reverse window stops cleanly at 4 MiB cap", func(t *testing.T) {
+		home := t.TempDir()
+		sessPath := filepath.Join(home, ".claude", "projects", "big", "33333333-3333-3333-3333-333333333333.jsonl")
+		var b strings.Builder
+		b.WriteString(`{"type":"assistant","message":{"model":"claude-opus-4-6"}}` + "\n")
+		// Append ~4.5 MiB of non-model padding lines after the assistant message.
+		padLine := `{"type":"progress","blob":"` + strings.Repeat("a", 4096) + `"}` + "\n"
+		for i := 0; i < 1150; i++ {
+			b.WriteString(padLine)
+		}
+		mustWriteFile(t, sessPath, b.String())
+
+		res := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"CLAUDECODE":             "1",
+				"CLAUDE_CODE_SESSION_ID": "33333333-3333-3333-3333-333333333333",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if res.Model != "" {
+			t.Errorf("expected 4 MiB scan cap to stop before byte 0, got model %q", res.Model)
+		}
+	})
+
+	t.Run("codex thread isolation with session_meta and turn_context", func(t *testing.T) {
+		home := t.TempDir()
+		codexHome := filepath.Join(home, "custom-codex")
+		otherPath := filepath.Join(codexHome, "sessions", "2026", "12", "03", "rollout-2026-12-03T12-00-00-other-thread.jsonl")
+		mustWriteFile(t, otherPath, `{"type":"turn_context","payload":{"model":"gpt-5.4"}}`+"\n")
+
+		targetPath := filepath.Join(codexHome, "sessions", "2026", "12", "03", "rollout-2026-12-03T10-00-00-thread-abc123.jsonl")
+		var b strings.Builder
+		b.WriteString(`{"type":"session_meta","payload":{"model_provider":"openai","cli_version":"0.42.0"}}` + "\n")
+		b.WriteString(`{"type":"turn_context","payload":{"model":"gpt-4.1"}}` + "\n")
+		b.WriteString(`{"type":"event_msg","payload":"` + strings.Repeat("z", 150*1024) + `"}` + "\n")
+		b.WriteString(`{"type":"turn_context","payload":{"model":"codex-mini-latest"}}` + "\n")
+		mustWriteFile(t, targetPath, b.String())
+
+		res := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"CODEX_HOME":      codexHome,
+				"CODEX_THREAD_ID": "thread-abc123",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if !res.Detected {
+			t.Fatal("expected detection")
+		}
+		if res.Harness != "codex@0.42.0" {
+			t.Errorf("Harness = %q, want codex@0.42.0", res.Harness)
+		}
+		if res.Model != "openai/codex-mini-latest" {
+			t.Errorf("Model = %q, want openai/codex-mini-latest", res.Model)
+		}
+		if res.ModelSource != "session:CODEX_THREAD_ID" {
+			t.Errorf("ModelSource = %q, want session:CODEX_THREAD_ID", res.ModelSource)
+		}
+
+		// Without CODEX_THREAD_ID, must not scan rollout files by mtime.
+		resNoThread := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"CODEX_HOME":    codexHome,
+				"CODEX_SANDBOX": "workspace-write",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resNoThread.Model != "" {
+			t.Errorf("without CODEX_THREAD_ID must not scan sessions, got %+v", resNoThread)
+		}
+	})
+
+	t.Run("opencode exact JSON session and silent SQLite skip", func(t *testing.T) {
+		home := t.TempDir()
+		storage := filepath.Join(home, ".local", "share", "opencode", "storage")
+		mustWriteFile(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"), "SQLite format 3\x00binary")
+
+		// Only SQLite exists -> silently skip to harness-only.
+		resSQLite := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"OPENCODE":            "1",
+				"OPENCODE_SESSION_ID": "ses_onlydb",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if !resSQLite.Detected || resSQLite.Harness != "opencode" || resSQLite.Model != "" {
+			t.Fatalf("SQLite-only should skip silently, got %+v", resSQLite)
+		}
+
+		// Add pure JSON message metadata for ses_123 and another session ses_999.
+		mustWriteFile(t, filepath.Join(storage, "message", "ses_999", "msg_002.json"), `{"providerID":"openai","modelID":"gpt-5"}`)
+		mustWriteFile(t, filepath.Join(storage, "message", "ses_123", "msg_001.json"), `{"providerID":"anthropic","modelID":"claude-sonnet-4-5"}`)
+
+		resJSON := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"OPENCODE":            "1",
+				"OPENCODE_SESSION_ID": "ses_123",
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resJSON.Model != "anthropic/claude-sonnet-4-5" || resJSON.ModelSource != "session:OPENCODE_SESSION_ID" {
+			t.Fatalf("unexpected opencode session result: %+v", resJSON)
+		}
+	})
+}
+
+func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
+	t.Run("claude config precedence, alias mapping, and untrusted injection rejection", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+
+		// Malicious repo configs with newline/trailer injection & angle brackets MUST be rejected,
+		// continuing waterfall down to clean user home config.
+		mustWriteFile(t, filepath.Join(repo, ".claude", "settings.local.json"), `{"model": "claude-sonnet-4\nSigned-off-by: Evil <evil@attacker.com>"}`)
+		mustWriteFile(t, filepath.Join(repo, ".claude", "settings.json"), `{"model": "claude-opus-4 <inject@x.com>"}`)
+		mustWriteFile(t, filepath.Join(home, ".claude", "settings.json"), `{"model": "sonnet"}`)
+
+		res := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(map[string]string{"CLAUDECODE": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if res.Model != "anthropic/claude-sonnet" || res.ModelSource != "config:~/.claude/settings.json" {
+			t.Fatalf("expected clean fallback after rejecting untrusted repo configs, got %+v", res)
+		}
+
+		// Valid repo settings.local.json overrides settings.json and home settings.
+		mustWriteFile(t, filepath.Join(repo, ".claude", "settings.local.json"), `{"model": "opus"}`)
+		resLocal := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(map[string]string{"CLAUDECODE": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resLocal.Model != "anthropic/claude-opus" || resLocal.ModelSource != "config:.claude/settings.local.json" {
+			t.Fatalf("expected repo local config alias, got %+v", resLocal)
+		}
+
+		// Oversized (>64 KiB) config file is silently ignored.
+		hugeCfg := `{"padding":"` + strings.Repeat("a", maxConfigFileBytes+100) + `","model":"haiku"}`
+		mustWriteFile(t, filepath.Join(repo, ".claude", "settings.local.json"), hugeCfg)
+		resOversized := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(map[string]string{"CLAUDECODE": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resOversized.Model != "anthropic/claude-sonnet" || resOversized.ModelSource != "config:~/.claude/settings.json" {
+			t.Fatalf("oversized local config should be skipped, got %+v", resOversized)
+		}
+	})
+
+	t.Run("codex config.toml top-level only and injection rejection", func(t *testing.T) {
+		home := t.TempDir()
+		codexHome := filepath.Join(home, ".codex")
+		tomlContent := strings.Join([]string{
+			"# Codex config",
+			`model_provider = "openai" # comment`,
+			`model = "gpt-5.3-codex"`,
+			"",
+			"[profiles.fast]",
+			`model = "wrong-section-model"`,
+		}, "\n")
+		mustWriteFile(t, filepath.Join(codexHome, "config.toml"), tomlContent)
+
+		res := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(map[string]string{"CODEX_CI": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if res.Model != "openai/gpt-5.3-codex" || res.ModelSource != "config:~/.codex/config.toml" {
+			t.Fatalf("unexpected codex toml result: %+v", res)
+		}
+
+		// Escaped newline injection in TOML must be rejected.
+		mustWriteFile(t, filepath.Join(codexHome, "config.toml"), `model = "gpt-5\nX-Agent-Harness: evil"`+"\n")
+		resInject := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(map[string]string{"CODEX_CI": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resInject.Model != "" {
+			t.Fatalf("expected TOML newline injection to be rejected, got %+v", resInject)
+		}
+	})
+
+	t.Run("gemini settings.json string and object forms", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+
+		mustWriteFile(t, filepath.Join(repo, ".gemini", "settings.json"), `{"model": {"name": "gemini-2.5-pro"}}`)
+		resObj := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(map[string]string{"GEMINI_CLI": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resObj.Model != "google/gemini-2.5-pro" || resObj.ModelSource != "config:.gemini/settings.json" {
+			t.Fatalf("unexpected gemini object config result: %+v", resObj)
+		}
+
+		// Placeholder "auto" in repo falls back to string form in home config.
+		mustWriteFile(t, filepath.Join(repo, ".gemini", "settings.json"), `{"model": "auto"}`)
+		mustWriteFile(t, filepath.Join(home, ".gemini", "settings.json"), `{"model": "gemini-2.5-flash"}`)
+		resStr := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(map[string]string{"GEMINI_CLI": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resStr.Model != "google/gemini-2.5-flash" || resStr.ModelSource != "config:~/.gemini/settings.json" {
+			t.Fatalf("unexpected gemini string config result: %+v", resStr)
+		}
+	})
+
+	t.Run("opencode.json repo and global fallback", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(home, ".config", "opencode", "opencode.json"), `{"model": "openrouter/anthropic/claude-sonnet-4"}`)
+
+		res := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(map[string]string{"OPENCODE": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if res.Model != "anthropic/claude-sonnet-4" || res.ModelSource != "config:~/.config/opencode/opencode.json" {
+			t.Fatalf("unexpected opencode config result: %+v", res)
+		}
+	})
+
+	t.Run("aider.conf.yml top-level key and injection rejection", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+		mustWriteFile(t, filepath.Join(repo, ".aider.conf.yml"), strings.Join([]string{
+			"# Aider config",
+			"nested:",
+			"  model: wrong-nested",
+			`model: "claude-sonnet-4\nEvil: injected"`,
+		}, "\n"))
+		mustWriteFile(t, filepath.Join(home, ".aider.conf.yml"), "model: deepseek-reasoner # inline comment\n")
+
+		res := Detect(Options{
+			HomeDir:      home,
+			RepoRoot:     repo,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 42, Name: "aider"}},
+		})
+		if res.Model != "deepseek/deepseek-reasoner" || res.ModelSource != "config:~/.aider.conf.yml" {
+			t.Fatalf("unexpected aider config result: %+v", res)
+		}
+	})
+}
+
+func TestModelWaterfallPriorityAndSanitizationRejection(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	sessPath := filepath.Join(home, ".claude", "projects", "p", "44444444-4444-4444-4444-444444444444.jsonl")
+	mustWriteFile(t, sessPath, `{"type":"assistant","message":{"model":"claude-haiku-4-5"}}`+"\n")
+	mustWriteFile(t, filepath.Join(repo, ".claude", "settings.json"), `{"model":"opus"}`)
+
+	proc := []ProcessInfo{
+		{PID: 50, Name: "claude", Args: []string{"claude", "--model", "claude-sonnet-4-5"}},
+	}
+
+	// Step A (env) beats Step B (arg), Step C (session), Step D (config).
+	resA := Detect(Options{
+		HomeDir:  home,
+		RepoRoot: repo,
+		LookupEnv: envMap(map[string]string{
+			"ANTHROPIC_MODEL":        "claude-opus-4-6",
+			"CLAUDE_CODE_SESSION_ID": "44444444-4444-4444-4444-444444444444",
+		}),
+		ProcessChain: proc,
+	})
+	if resA.Model != "anthropic/claude-opus-4-6" || resA.ModelSource != "env:ANTHROPIC_MODEL" {
+		t.Fatalf("Step A priority failed: %+v", resA)
+	}
+
+	// Invalid Step A (injection / over-128 chars) falls through to Step B (CLI arg).
+	resB := Detect(Options{
+		HomeDir:  home,
+		RepoRoot: repo,
+		LookupEnv: envMap(map[string]string{
+			"ANTHROPIC_MODEL":        "bad model\nwith newline",
+			"CLAUDE_MODEL":           strings.Repeat("a", 129),
+			"CLAUDE_CODE_SESSION_ID": "44444444-4444-4444-4444-444444444444",
+		}),
+		ProcessChain: proc,
+	})
+	if resB.Model != "anthropic/claude-sonnet-4-5" || resB.ModelSource != "arg:--model" {
+		t.Fatalf("Step B fallback after invalid Step A failed: %+v", resB)
+	}
+
+	// Without Step A & B, Step C (session) beats Step D (config).
+	resC := Detect(Options{
+		HomeDir:  home,
+		RepoRoot: repo,
+		LookupEnv: envMap(map[string]string{
+			"CLAUDE_CODE_SESSION_ID": "44444444-4444-4444-4444-444444444444",
+		}),
+		ProcessChain: []ProcessInfo{{PID: 50, Name: "claude"}},
+	})
+	if resC.Model != "anthropic/claude-haiku-4-5" || resC.ModelSource != "session:CLAUDE_CODE_SESSION_ID" {
+		t.Fatalf("Step C priority failed: %+v", resC)
+	}
+
+	// Without Step A, B, C -> Step D (config).
+	resD := Detect(Options{
+		HomeDir:      home,
+		RepoRoot:     repo,
+		LookupEnv:    envMap(nil),
+		ProcessChain: []ProcessInfo{{PID: 50, Name: "claude"}},
+	})
+	if resD.Model != "anthropic/claude-opus" || resD.ModelSource != "config:.claude/settings.json" {
+		t.Fatalf("Step D fallback failed: %+v", resD)
+	}
+
+	// Without A, B, C, D -> Step E (harness-only).
+	resE := Detect(Options{
+		HomeDir:      t.TempDir(),
+		RepoRoot:     t.TempDir(),
+		LookupEnv:    envMap(nil),
+		ProcessChain: []ProcessInfo{{PID: 50, Name: "Antigravity.exe"}},
+	})
+	if !resE.Detected || resE.Harness != "antigravity" || resE.Model != "" || resE.ModelSource != "" {
+		t.Fatalf("Step E harness-only fallback failed: %+v", resE)
+	}
+}

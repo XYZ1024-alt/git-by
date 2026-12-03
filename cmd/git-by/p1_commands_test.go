@@ -312,7 +312,7 @@ func TestDoctorCommandHealthChecks(t *testing.T) {
 	env := newTestRepo(t)
 	repo := env.repoDir
 
-	// 1. Outside a git repository
+	// 1. Outside a git repository (no shim installed yet -> exits 0 without --strict)
 	nonGit := t.TempDir()
 	code, outsideOut, outsideErr := env.runApp(nonGit, nil, "doctor", "--no-color")
 	if code != 0 || outsideErr != "" {
@@ -322,30 +322,24 @@ func TestDoctorCommandHealthChecks(t *testing.T) {
 		t.Fatalf("unexpected outside-repo doctor output:\n%s", outsideOut)
 	}
 
-	// 2. Inside repo with chained hook, current global rule, active session, and by.author=off
-	hooksDir := filepath.Join(repo, ".git", "hooks")
-	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(hooksDir, "prepare-commit-msg"), []byte("#!/bin/sh\necho user-hook\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(env.homeDir, ".claude"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	env.mustRunApp(repo, nil, "hook", "install")
-	env.mustRunApp(repo, nil, "setup", "--global", "--agent", "claude", "--yes", "--no-color")
+	// 2. Install shim into isolated HOME and place shimDir at front of PATH.
+	env.mustRunApp(repo, nil, "setup", "--no-path", "--no-color")
+	shimDir := setup.ShimDir(env.homeDir, os.LookupEnv)
+	origPath := os.Getenv("PATH")
+	shimFirstPath := shimDir + string(os.PathListSeparator) + env.binDir + string(os.PathListSeparator) + origPath
+
 	env.mustRunApp(repo, nil, "set", "impl", "anthropic/claude-sonnet-4")
 	env.mustGit(repo, nil, "config", "by.author", "off")
 
-	// Healthy strict check passes
-	strictOut := env.mustRunApp(repo, nil, "doctor", "--strict", "--no-color")
+	// Healthy strict check passes when shim is installed, version matches, and shim leads PATH.
+	strictOut := env.mustRunApp(repo, map[string]string{"PATH": shimFirstPath}, "doctor", "--strict", "--no-color")
 	for _, want := range []string{
 		"[OK] git-by in $PATH",
-		"chained (.git-by-orig)",
-		"Claude Code",
-		"current (v",
-		"by.author: off (trailers-only mode)",
+		"[OK] Shim binary:",
+		"[OK] Shim version:",
+		"[OK] Active in $PATH:",
+		"[OK] Real git:",
+		"by.author:     off (trailers-only mode)",
 		"All health checks passed.",
 	} {
 		if !strings.Contains(strictOut, want) {
@@ -353,51 +347,46 @@ func TestDoctorCommandHealthChecks(t *testing.T) {
 		}
 	}
 
-	// 3. Drifted global rule triggers --strict exit 1 and appears in --json
-	claudeMD := filepath.Join(env.homeDir, ".claude", "rules", "git-by.md")
-	b, err := os.ReadFile(claudeMD)
-	if err != nil {
+	// 3. Version mismatch triggers --strict exit 1 and appears in --json.
+	verFile := setup.VersionFilePath(env.homeDir, os.LookupEnv)
+	if err := os.WriteFile(verFile, []byte("0.0.1-stale\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	drifted := strings.Replace(string(b), "git by commit", "git by tampered", 1)
-	if err := os.WriteFile(claudeMD, []byte(drifted), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	code, driftJSON, _ := env.runApp(repo, nil, "doctor", "--json", "--strict")
+	code, mismatchJSON, _ := env.runApp(repo, map[string]string{"PATH": shimFirstPath}, "doctor", "--json", "--strict")
 	if code != 1 {
-		t.Fatalf("expected doctor --strict to fail on drifted rule, got code=%d\n%s", code, driftJSON)
+		t.Fatalf("expected doctor --strict to fail on version mismatch, got code=%d\n%s", code, mismatchJSON)
 	}
 	var docRep doctorJSONReport
-	if err := json.Unmarshal([]byte(driftJSON), &docRep); err != nil {
-		t.Fatalf("decode doctor json: %v\n%s", err, driftJSON)
+	if err := json.Unmarshal([]byte(mismatchJSON), &docRep); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, mismatchJSON)
 	}
-	if docRep.Healthy {
-		t.Fatalf("expected healthy=false in doctor JSON")
-	}
-	foundDrifted := false
-	for _, r := range docRep.GlobalRules {
-		if r.AgentID == "claude" && r.Status == string(setup.StatusDrifted) {
-			foundDrifted = true
-		}
-	}
-	if !foundDrifted {
-		t.Fatalf("expected claude rule status=drifted in doctor JSON: %+v", docRep.GlobalRules)
+	if docRep.Healthy || docRep.Shim.VersionMatch {
+		t.Fatalf("expected healthy=false & version_match=false in doctor JSON: %+v", docRep)
 	}
 
-	// 3b. Legacy unversioned block triggers outdated status; missing binary from PATH warns
-	legacyBlock := strings.Replace(string(b), "<!-- git-by:version 1 -->\n", "", 1)
-	if err := os.WriteFile(claudeMD, []byte(legacyBlock), 0o644); err != nil {
+	// Restore version stamp and test probe non-leakage of secret env values.
+	if err := os.WriteFile(verFile, []byte(version+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	code, legacyOut, _ := env.runApp(repo, nil, "doctor", "--strict", "--no-color")
-	if code != 1 || !strings.Contains(legacyOut, "outdated") {
-		t.Fatalf("expected outdated rule warning with exit 1, got code=%d\n%s", code, legacyOut)
+	const secretToken = "super-secret-antigravity-token-xyz"
+	probeJSON := env.mustRunApp(repo, map[string]string{
+		"PATH":                        shimFirstPath,
+		"ANTIGRAVITY_AGENT":           "1",
+		"ANTIGRAVITY_CONVERSATION_ID": secretToken,
+		"ANTIGRAVITY_CSRF_TOKEN":      secretToken,
+	}, "doctor", "--json")
+	if strings.Contains(probeJSON, secretToken) {
+		t.Fatalf("doctor JSON leaked secret env value:\n%s", probeJSON)
 	}
-	// Restore current rule and test missing git-by in PATH (keeping git in PATH)
-	if err := os.WriteFile(claudeMD, b, 0o644); err != nil {
-		t.Fatal(err)
+	var probeRep doctorJSONReport
+	if err := json.Unmarshal([]byte(probeJSON), &probeRep); err != nil {
+		t.Fatalf("decode probe doctor json: %v", err)
 	}
+	if !probeRep.Probe.Detected || probeRep.Probe.Harness != "antigravity" {
+		t.Fatalf("expected antigravity probe hit in doctor JSON, got %+v", probeRep.Probe)
+	}
+
+	// 4. Missing git-by from PATH warns and fails --strict.
 	gitExe, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +411,7 @@ func TestDoctorCommandHealthChecks(t *testing.T) {
 		t.Fatalf("expected missing $PATH warning with exit 1, got code=%d\nstdout:\n%s\nstderr:\n%s", code, noPathStdout.String(), noPathStderr.String())
 	}
 
-	// 4. Corrupt by-session.json is surfaced cleanly
+	// 5. Corrupt by-session.json is surfaced cleanly.
 	sessPath := strings.TrimSpace(env.mustGit(repo, nil, "rev-parse", "--git-path", "by-session.json"))
 	if !filepath.IsAbs(sessPath) {
 		sessPath = filepath.Join(repo, sessPath)
@@ -430,7 +419,7 @@ func TestDoctorCommandHealthChecks(t *testing.T) {
 	if err := os.WriteFile(sessPath, []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	code, corruptOut, _ := env.runApp(repo, nil, "doctor", "--strict", "--no-color")
+	code, corruptOut, _ := env.runApp(repo, map[string]string{"PATH": shimFirstPath}, "doctor", "--strict", "--no-color")
 	if code != 1 || !strings.Contains(corruptOut, "corrupt") {
 		t.Fatalf("expected corrupt session warning with exit 1, got code=%d\n%s", code, corruptOut)
 	}
@@ -609,7 +598,7 @@ func TestRouterHelpStatsRegressionAndProtocolIsolation(t *testing.T) {
 	repo := env.repoDir
 
 	rootHelp := env.mustRunApp(repo, nil, "help")
-	for _, cmd := range []string{"set", "unset", "status", "clear", "commit", "blame", "log", "check", "doctor", "stats", "setup", "hook", "completion"} {
+	for _, cmd := range []string{"set", "unset", "status", "clear", "commit", "blame", "log", "check", "doctor", "stats", "setup", "completion"} {
 		if !strings.Contains(rootHelp, cmd) {
 			t.Fatalf("root help missing command %q:\n%s", cmd, rootHelp)
 		}

@@ -2,7 +2,7 @@
 
 # `git-by`
 
-**为 Git 与多智能体协作打造的零侵入、签名安全、Worktree 隔离的 AI 代码溯源工具。**
+**零侵入 `$PATH` Git 包装器与被动进程/会话探针，为 Git 与多智能体协作提供签名安全的 AI 代码溯源。**
 
 [![Go Version](https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=flat-square&logo=go)](https://go.dev/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Pure%20Stdlib)-3fb950?style=flat-square)](#项目概览)
@@ -12,7 +12,7 @@
 
 [**English**](./README.md) · **简体中文**
 
-[项目概览](#项目概览) · [安装](#安装) · [快速上手](#快速上手) · [核心用法](#核心用法) · [溯源规范](#溯源规范与架构) · [CLI 速查](#cli-速查)
+[项目概览](#项目概览) · [安装](#安装) · [快速上手](#快速上手) · [被动探针](#被动探针与多会话隔离) · [核心用法](#核心用法) · [溯源规范](#溯源规范与架构) · [CLI 速查](#cli-速查与配置) · [覆盖边界](#覆盖范围限制与安全边界)
 
 <br />
 
@@ -24,7 +24,7 @@
 
 ## 项目概览
 
-`git-by` 是一个纯 Go 标准库编写、零外部依赖的 Git 原生子命令（`git by`），在 Git 计算 Commit 哈希与加密签名**之前**一次性完成多智能体代码溯源注入。
+`git-by` 是一款纯 Go 标准库编写、零外部依赖（`CGO_ENABLED=0`）的 **`$PATH` Git 二进制包装器（Shim）+ 被动进程/会话探针 + 原生 `git by` CLI**。它在 Git 计算 Commit 哈希与加密签名**之前**单趟注入 AI 溯源信息——开发者与各类编程 Agent 照常执行原生 `git commit` 即可，无需改动任何 Agent 的提示词或配置目录。
 
 ```text
 $ git log -1 --format=fuller
@@ -44,26 +44,28 @@ CommitDate: Wed Nov 25 21:40:12 2026 +0800
     X-Agent-Harness: pi@1.0.0
 ```
 
-- **签名与身份 100% 安全** — 仅通过子进程内存态环境变量与 `prepare-commit-msg` 管道单趟注入：绝不事后 `post-commit --amend`、绝不污染 `.git/config`、绝不伪造机器人 `Co-authored-by` 邮箱，确保 **GPG / SSH 签名（`-S`）完好有效**且 **GitHub 贡献绿格子 100% 归属开发者本人**。
-- **Worktree 物理隔离的多智能体接力** — 按 Worktree 独立记录 5 大角色（`orchestrator`、`planner`、`implementer`、`reviewer`、`committer`）、宿主 Harness 与验证工具（`by-session.json`）；多 Agent 并行互不串台，`pre-commit` 检查失败时自动保留会话以便重试。
-- **一键接入主流编程 Agent** — `git by setup` 自动检测并幂等配置 **30 款主流 CLI 智能体与 AI IDE**。
-- **流式统计看板与自适应 SVG 卡片** — `git by stats` 以恒定内存单趟扫描仓库提交与代码行数占比，支持终端看板、JSON 导出及深浅色自适应 SVG 徽章卡片。
+- **零系统提示词 Token 开销，零模型 ID 幻觉** — 不再向 Agent 注入规则文档，不消耗任何上下文 Token，也不会因模型自我报告漂移或产生幻觉；溯源信息直接采集自运行时的进程树、经核实的环境变量指纹与会话日志。
+- **零写入任何 AI Agent 配置目录** — 绝不改动 `~/.claude/`、`~/.codex/`、`.cursorrules` 或任何工具的私有配置文件，单一的 `~/.git-by/shims/git` 即可统一覆盖所有 CLI Agent 与 AI IDE。
+- **透明穿透 Shell 脚本与 Makefile** — 无论是脚本、Makefile、构建流水线还是嵌套调用的 CLI Agent，只要执行普通 `git commit` 即可自动经由 `$PATH` Shim 完成溯源。
+- **GPG / SSH 签名与 GitHub 贡献图 100% 完好** — 仅在内存中传入 `GIT_AUTHOR_NAME` 并通过临时链式 `prepare-commit-msg` 单趟写入 Trailers：绝不事后 `post-commit --amend`、绝不修改 `.git/config`、绝不伪造机器人 `Co-authored-by` 邮箱，确保 `-S` 加密签名有效且 GitHub 绿格子 100% 归属开发者本人。
+- **严格 Fail-Open 故障降级** — 约 99.5% 的非 `commit` 命令以零磁盘 I/O 极速直通真实 `git`；被动 `commit` 路径全程受顶层 `recover()` 兜底保护，任何探针、配置或临时目录异常均只向 `stderr` 打印脱敏单行警告并立即回退真实 `git`，确保全机 Git 永不瘫痪。
+- **Worktree 隔离、合规审计与流式统计** — 按 Worktree 独立隔离 `by-session.json`（默认 12 小时 TTL），内置 `git by log` / `blame` / `check` 审计与恒定内存 `git by stats` 看板、Markdown/JSON 报表及深浅色自适应 SVG 卡片。
 
 <details>
-<summary><strong>为什么不用 <code>Co-authored-by</code>、<code>post-commit --amend</code> 或修改 <code>.git/config</code>？</strong></summary>
+<summary><strong>为什么选择 <code>$PATH</code> Git Shim，而非 Prompt 规则、<code>Co-authored-by</code> 或 <code>--amend</code>？</strong></summary>
 
 <br />
 
-| 对比维度 | `git-by` | 伪造 `Co-authored-by` | `post-commit --amend` | 修改 `.git/config` | 重型 Daemon / 代理 |
+| 对比维度 | `git-by`（`$PATH` Shim） | Prompt 规则 / Agent Hook | 伪造 `Co-authored-by` | `post-commit --amend` | 修改 `.git/config` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **GPG / SSH 签名 (`-S`)** | **100% 完好有效** | 有效 | **签名损坏**（重写 SHA） | 有效 | 易失效 / 需代理密钥 |
-| **GitHub 绿格子统计** | **100% 归属人类** | 混入虚假机器人账号 | 保留 | 改邮箱即丢失 | 取决于代理实现 |
-| **`git worktree` 并发** | **按 Worktree 隔离** | 每次手动拼写 | 共享钩子竞态 | **严重串台**（共享配置） | 状态同步笨重 |
-| **多智能体分工粒度** | **5 角色 + Harness + 工具** | 单行扁平标签 | 单行扁平标签 | 仅能改作者名 | 外部私有数据库 |
-| **Linux Kernel `Assisted-by`** | **原生严格遵循** | 违反禁 AI Co-author | 部分兼容 | 无规范 Trailer | 私有非标字段 |
-| **`pre-commit` 失败重试** | **自动保留会话** | 需手动重输 | 丢失或重复 amend | **残留脏 `.git/config`** | 不可预期 |
-| **Husky / Lefthook 兼容** | **`$0` 安全链式转发** | 手动 | `post-commit` 冲突 | 无 | 常覆盖 `hooksPath` |
-| **运行时体积与依赖** | **单文件静态二进制（0 依赖）** | 无 | Shell / Node / Python | Shell 脚本 | 后台常驻进程 + DB |
+| **系统提示词 Token 开销** | **零开销** | 每轮对话持续消耗 | 依赖提示词 | 无 | 无 |
+| **模型 ID 准确度** | **运行时事实（零幻觉）** | 易受 LLM 漂移影响 | 手动 / 提示词 | 手动 / 提示词 | 仅静态配置 |
+| **写入 Agent 配置目录** | **零侵入** | 需修改各工具规则文件 | 修改提示词 | 写入仓库钩子 | 污染 `.git/config` |
+| **脚本 / Makefile 穿透** | **透明穿透（`$PATH`）** | 子 Shell 易绕过 | 易绕过 | 脆弱 | 全局竞态 |
+| **GPG / SSH 签名（`-S`）** | **100% 完好有效** | 有效 | 有效 | **签名损坏**（重写 SHA） | 有效 |
+| **GitHub 绿格子统计** | **100% 归属人类** | 归属人类 | 混入虚假机器人账号 | 归属人类 | 改邮箱即丢失 |
+| **异常降级策略** | **严格 Fail-Open** | 静默漏报或钩子阻断 | 手动处理 | 丢失或重复 amend | **残留脏配置** |
+| **运行时体积与依赖** | **单文件静态二进制（0 依赖）** | 多套规则与脚本 | 无 | Shell / Node / Python | Shell 脚本 |
 
 </details>
 
@@ -88,53 +90,110 @@ scoop install git-by
 git clone https://github.com/XYZ1024-alt/git-by.git && cd git-by && make install
 ```
 
-也可前往 [GitHub Releases](https://github.com/XYZ1024-alt/git-by/releases) 下载适用于 Linux、macOS、Windows（`amd64` / `arm64`）的零依赖预编译静态二进制包。
+也可前往 [GitHub Releases](https://github.com/XYZ1024-alt/git-by/releases) 下载适用于 Linux、macOS、Windows（`amd64` / `arm64`）的零依赖预编译静态二进制包（`CGO_ENABLED=0`）。
 
 ---
 
 ## 快速上手
 
-### 1. 一键接入编程 Agent（推荐）
+### 1. 一键部署 `$PATH` Git Shim（`git by setup`）
 
-安装后直接运行 `git by setup`。在交互式终端中会打开多选面板并默认勾选已检测到的工具（`Space` 切换勾选，`Enter` 确认写入）；在脚本或 CI 中传入 `-y` 即可按自动检测结果无损注入，不会为未安装工具创建多余目录：
-
-```text
-$ git by setup
-git-by setup (global)
-  ↑/↓ move · Space select · a toggle all · Enter install · q/Esc cancel
-
-  > [x] Antigravity (agy)          ~/.gemini/config/rules/git-by.md      detected
-    [x] Pi Agent (pi)              ~/.pi/agent/APPEND_SYSTEM.md          detected
-    [x] Claude Code (claude)       ~/.claude/rules/git-by.md             detected
-    [ ] Codex (codex)              ~/.codex/AGENTS.md                    not detected
-    [ ] Cursor (cursor)            ~/.cursorrules                        not detected
-    ... (共支持 30 款主流 Harness)
-```
-
-配置完成后，你的编程 Agent 在后续协作与提交时会自动通过 `git by` 记录溯源信息。
-
-### 2. 或在终端手动使用
+安装完成后只需运行一次：
 
 ```bash
-# 记录工作流中的模型分工
-git by set plan openai/gpt-6.2-astra --harness claude-code@1.0.24
-git by set impl anthropic/claude-sonnet-5.5 --tool go-test --tool golangci-lint
-
-# 提交前预览生成的 Author、Committer 与 Git Trailers
-git by status
-
-# 执行提交（完整透传 -m、-am、-S、--amend、-- <paths> 等所有原生 git commit 参数）
-git add .
-git by commit -S -m "feat: add worktree-isolated session store"
+git by setup
 ```
+
+`git by setup` 会部署 `~/.git-by/shims/git`（Windows 为 `%USERPROFILE%\.git-by\shims\git.exe`，可通过 `GIT_BY_HOME` 自定义根目录），并通过受控的 `# >>> git-by initialize >>>` 标记块将其幂等置顶至各 Shell 的 `$PATH`：
+
+| 平台 | 默认 `git by setup` 写入目标（无需管理员权限） | 实现细节 |
+| :--- | :--- | :--- |
+| **macOS** | `~/.zshenv`、`~/.zprofile`、`~/.zshrc`、`~/.bashrc`（若存在）、`~/.config/fish/conf.d/git-by.fish` | 在系统 `/etc/zprofile` 运行 `path_helper` 重排 `/usr/bin` 之后再次将 Shim 顶回首位；软链接优先指向 `$PATH` 中的稳定 `git-by` 路径（防止 Homebrew 升级后悬空）。 |
+| **Linux** | `~/.zshenv`、`~/.profile`、`~/.bashrc`、`~/.config/fish/conf.d/git-by.fish`、`~/.config/environment.d/10-git-by.conf` | 通过 `environment.d` 让 systemd 桌面会话与 IDE 直接继承 Shim `$PATH`。 |
+| **Windows** | PowerShell 7 与 Windows PowerShell 5.1 `$PROFILE`、Git Bash（`~/.bashrc`、`~/.bash_profile`） | 默认免提权、后台非 Profile 进程零开销；采用原子拷贝 + 版本校验与 NTFS `Rename-Aside`，升级卸载不自锁。 |
+
+> **Windows `Machine PATH` 说明与可选 `--system`：** Windows 拼装进程 `PATH` 固定按 `Machine PATH + User PATH` 顺序，而 Git for Windows 默认写入系统级 `Machine PATH`（`C:\Program Files\Git\cmd`），因此修改用户注册表 `HKCU\Environment\Path` 无法排在系统 Git 之前。默认情况下，`git by setup` 通过 Shell Profile 末尾置顶即可无缝覆盖交互式终端；若希望同时覆盖 `pwsh -NoProfile`、直接 `CreateProcess("git")` 的子进程或桌面 GUI 提交按钮，可在以管理员身份运行的终端中执行 **`git by setup --system`**，将 `%USERPROFILE%\.git-by\shims` 置顶写入系统 `Machine PATH`。
+
+首次配置完成后：
+
+1. 新开终端（或在当前 Shell 执行 `hash -r` 刷新命令缓存），并**重启正在运行的 IDE / Agent 进程**使其加载新的 `$PATH`。
+2. 运行诊断与状态检查确认一切就绪：
+
+```bash
+git by doctor     # 检查 Shim 优先级、版本一致性、真实 git 路径与探针状态
+git by status     # 查看脱敏后的实时探针结果、暂存会话与 Author/Trailers 预览
+```
+
+### 2. 像往常一样直接运行原生 `git commit`
+
+Shim 生效后，开发者与 AI Agent 均无需改变任何提交习惯：
+
+```bash
+# 在 Claude Code、Codex、Gemini CLI、Cursor、Antigravity、脚本或 Makefile 中直接提交：
+git add .
+git commit -S -m "feat(auth): enforce PKCE S256 verification"
+# -> 自动识别当前 Agent 上下文并完成单趟溯源注入，GPG/SSH 签名 100% 完好！
+
+# 在纯人类终端（无 AI 宿主且无暂存会话）中提交：
+git commit -m "chore: update dependencies"
+# -> 零修改直通原生 git。
+```
+
+随时可使用逃生开关跳过溯源：
+
+```bash
+git commit --no-by -m "chore: manual hotfix"   # 安全剥离 --no-by 并直通真实 git
+GIT_BY_DISABLE=1 git commit -m "..."           # 进程级全局禁用，零参数解析极早直通
+git config by.enabled false                    # 在当前仓库关闭被动 Shim 拦截
+```
+
+---
+
+## 被动探针与多会话隔离
+
+当 `shims/git` 拦截到 `git commit`（或非 `!` 开头且展开为 `commit` 的 Git 别名，如 `alias.ci = commit`）时，探针引擎按以下 **8 级优先级瀑布**由高到低解析 AI 溯源上下文：
+
+1. **显式 CLI 参数** — 仅限显式执行 `git by commit --impl ...` 时生效。
+2. **`GIT_BY_*` 环境变量** — 经过严格字符消毒后覆盖会话与探针结果。
+3. **未过期的 Worktree `by-session.json`** — 通过 `git by set` 暂存，受 `by.sessionTTL`（默认 **`12h`**）过期保护。
+4. **当前生效 Harness 专属 `*_MODEL` 环境变量** — 严格按命中的 Harness 读取对应变量（`claude-code` 读 `ANTHROPIC_MODEL` / `CLAUDE_MODEL`、`codex` 读 `CODEX_MODEL` / `OPENAI_MODEL`、`gemini-cli` 读 `GEMINI_MODEL`、`opencode` 读 `OPENCODE_MODEL`、`pi` 读 `PI_MODEL`、`aider` 读 `AIDER_MODEL`）。
+5. **最近祖先 CLI 进程命令行 `--model` / `-m` 参数** — 零 CGO 读取操作系统进程树命令行提取。
+6. **精确 `SESSION_ID` / `THREAD_ID` 绑定的尾部反向滑窗查找** — 仅在存在唯一会话主键时按 `64 KiB` 分块反向扫描（上限 `4 MiB`）：
+   - `claude-code`（`CLAUDE_CODE_SESSION_ID`）：`~/.claude/projects/*/<uuid>.jsonl`（提取最后一条 `assistant` 的 `message.model`）。
+   - `codex`（`CODEX_THREAD_ID`）：`$CODEX_HOME/sessions/*/*/*/rollout-*-<uuid>.jsonl`（提取最后一条 `turn_context.payload.model`）。
+   - `opencode`（`OPENCODE_SESSION_ID`）：仅解析纯 JSON 会话元数据（遇 SQLite `opencode.db` 静默跳过，坚守零外部依赖）。
+   - **严格多会话隔离：** 缺乏唯一会话 ID 时**严禁**按目录 `mtime` 盲扫，彻底杜绝多窗口并行会话串台。
+7. **消毒后的公开静态配置兜底** — 读取上限 `64 KiB`（仓库级优先于用户级：`.claude/settings.local.json`、`.claude/settings.json`、`~/.claude/settings.json`、`$CODEX_HOME/config.toml` / `~/.codex/config.toml`、`.gemini/settings.json`、`opencode.json`、`.aider.conf.yml`）。所有来自外部或仓库文件的不可信值均须通过严格白名单校验（仅允许 `[A-Za-z0-9._:+/@-]`、上限 `128` 字节，拒绝空格、`\r`/`\n`、`<>` 与控制字符），非法值直接丢弃，阻断恶意仓库注入伪造 Author 或 Trailer。
+8. **Harness-only 回退** — 对于 Antigravity、Cursor、Windsurf 等不暴露动态模型的 GUI IDE，回退生成 `Author: <Name> by <harness>`、`Assisted-by: <harness>` 与 `X-Agent-Harness: <harness>`，绝不伪造 `X-Agent-Implementer`。
+
+### 最近祖先优先（Innermost-Agent-Wins）与提交门禁保护
+
+- **嵌套宿主隔离与防 PID 复用：** 探针沿 `git` 的父进程链由近及远向上扫描（Linux `/proc`、macOS `sysctl`/`kinfo_proc`、Windows Toolhelp32 + PEB），每层校验 `parent.StartTime <= child.StartTime` 防范 PID 复用误判，并对脱离会话的 `tmux`/`screen`/`zellij` 复用器执行环境去污。**距离 `git` 最近的 Agent 唯一胜出**——例如在 Antigravity 内置终端中运行 `claude` 时（`git → bash → claude → pwsh → language_server → Antigravity`），探针在 `claude` 处立即锁定 `claude-code` 并停止，彻底忽略外层继承的 `ANTIGRAVITY_AGENT=1`。
+- **机密凭据零泄露：** `git by status`、`git by doctor` 与所有 stderr 诊断信息仅输出命中的环境变量**键名（Key）**（如 `env:CLAUDE_CODE_SESSION_ID`），严禁打印任何环境变量原始值。
+- **合并、预览与 `--amend` 安全门禁：**
+  - 检测到 `MERGE_HEAD`（合并冲突收尾提交）或 `-C`/`-c`（复用提交信息）时自动跳过打标，直通真实 `git`。
+  - 只读预览标志（`-h`、`--help`、`--dry-run`、`--short`、`--porcelain`、`--long`）原样直通且绝不误删 `by-session.json`。
+  - 执行 `--amend` 时，若原 `HEAD` 作者邮箱与当前 `user.email` 不同（如 `git rebase -i` 编辑同事提交），**严禁改写原作者 `Author` 姓名**；若为同一作者且原 `HEAD` 已记录具体 `X-Agent-*` 模型而当前探针仅为 Harness-only，则自动继承原模型归属不降级。
+  - `by-session.json` 超过 `by.sessionTTL` 后，被动 Shim 不自动套用也不静默删除，仅在 `stderr` 与 `status` 提示已过期（可执行 `git by clear` 清理，或显式运行 `git by commit` 强制使用）。
+
+<details>
+<summary><strong>查看被动探针内置识别的 CLI Agent、AI IDE 与编辑器扩展</strong></summary>
+
+<br />
+
+- **CLI 智能体（16 款）：** Claude Code (`claude-code`)、OpenAI Codex (`codex`)、Gemini CLI (`gemini-cli`)、OpenCode (`opencode`)、Pi Agent (`pi`)、Oh My Pi (`omp`)、Aider (`aider`)、Goose (`goose`)、Crush (`crush`)、Factory Droid (`droid`)、Amp (`amp`)、Qwen Code (`qwen-code`)、Kimi Code (`kimi-code`)、DeepSeek Harness (`dsh`)、OpenHands (`openhands`)、Hermes Agent (`hermes`)。
+- **AI 原生 IDE（5 款）：** Antigravity (`antigravity`)、Cursor (`cursor`)、Windsurf (`windsurf`)、Trae (`trae`)、Kiro (`kiro`)。
+- **VS Code / JetBrains 扩展 ID 精确门控（6 款）：** Cline (`cline`)、Roo Code (`roo-code`)、Kilo Code (`kilocode`)、GitHub Copilot (`copilot`)、Continue (`continue`)、Augment (`augment`)——仅在祖先进程链命中对应扩展 ID 时激活，确保普通 VS Code / JetBrains 终端保持纯净人类环境。
+
+</details>
 
 ---
 
 ## 核心用法
 
-### 多智能体分步接力（`set` → `status` → `commit`）
+### 多智能体分步接力（`set` / `unset` / `status` / `clear` / `commit`）
 
-每个 `git worktree` 的会话独立原子存储在 `$(git rev-parse --git-path by-session.json)` 中：
+当一次提交由多个模型按角色接力完成时，可在当前 Worktree 独立存储的 `$(git rev-parse --git-path by-session.json)` 中暂存完整角色分工（多 `git worktree` 并行互不干扰）：
 
 ```bash
 git by set orch anthropic/claude-opus-5.5 --harness pi@1.0.0
@@ -143,8 +202,8 @@ git by set impl openai/gpt-6-astra --tool go-test
 git by set impl anthropic/claude-sonnet-5.5 --tool golangci-lint # 默认按序去重追加
 git by set rev  google/gemini-4-carbon
 
-git by status                                                    # 预览溯源面板
-git by commit -m "feat(engine): add zero-amend hook forwarding"  # 提交成功后自动清空会话
+git by status                                                    # 预览探针与暂存会话
+git commit -m "feat(engine): add zero-amend hook forwarding"     # 提交成功后自动清空会话
 ```
 
 | 角色名称 | 简写别名 | 赋值行为 |
@@ -155,75 +214,54 @@ git by commit -m "feat(engine): add zero-amend hook forwarding"  # 提交成功�
 | `reviewer` | `rev` | 单值（覆盖旧值） |
 | `committer` | `commit` | 单值（与唯一 `implementer` 相同时自动省略冗余 Trailer） |
 
-随时可通过 `git by clear` 清空当前 Worktree 暂存的会话数据。
+使用 `git by unset <role|harness|tools>`（或 `git by unset --tool <name>`）移除单项字段，或运行 `git by clear` 清空整个暂存会话。
 
-### 无状态单行模式、环境变量与 `--amend` 修订
+### 无状态单行模式、环境变量与显式 `git by commit`
 
-在单次提交、自动化脚本或容器沙箱中，可直接传参或配置 `GIT_BY_*` 环境变量。  
-**合并优先级：** `by-session.json` < `GIT_BY_*` 环境变量 < `git by commit` 命令行参数。
+在 CI 流水线或需要严格错误校验的场景中，可直接传参或通过环境变量注入：
 
 ```bash
-# 无状态单行提交
+# 无状态单行提交（严格校验模式）
 git by commit --impl anthropic/claude-sonnet-5.5 --plan openai/gpt-6.2-astra --tool vitest -am "feat: PKCE verifier"
 
-# 环境变量注入（适合 Agent 容器沙箱与 CI）
+# 环境变量注入（同时兼容原生 git commit 与 git by commit）
 export GIT_BY_IMPLEMENTER="openai/gpt-6-astra,anthropic/claude-sonnet-5.5"
-export GIT_BY_HARNESS="agy@2.0"
+export GIT_BY_HARNESS="antigravity@2.0"
 export GIT_BY_TOOLS="go-test,golangci-lint"
-git by commit -m "refactor: extract trailer encoder"
+git commit -m "refactor: extract trailer encoder"
 
-# 安全修订提交（保留原作者身份，去重刷新受管 Trailers，不重复叠加 "by <model>"）
-git by commit --impl anthropic/claude-sonnet-5.5 --amend --no-edit
+# 仅写入 Trailers，保持原始人类 Author 姓名不变
+git by commit --trailers-only -m "fix: preserve human author line"
 
 # 一键剥离已有提交中的受管 AI Trailers 与作者归属后缀
 git by commit --clear-trailers --amend --no-edit
 ```
 
-### Agent 规则管理（`setup` & `prompt`）
-
-`git by setup` 通过受控的 `<!-- git-by:start --> ... <!-- git-by:end -->` 标记块幂等维护全局或项目级规则，并为各工具自动填入专属 `--harness <name>`：
+### 历史检索、逐行溯源与 CI 合规校验（`log`、`blame`、`check`）
 
 ```bash
-git by setup                              # 交互式全局多选面板
-git by setup --yes                        # 非交互式自动检测写入
-git by setup --project                    # 仓库级接入（AGENTS.md、CLAUDE.md 等）
-git by setup --agent agy,claude,cursor    # 精确指定目标 Harness
-git by setup --dry-run                    # 预览变更计划（零磁盘写入）
-git by setup --uninstall                  # 无损卸载规则块（别名：--remove）
+# 按 AI 角色、Harness 或验证工具筛选提交历史（透传全部原生 git log 参数）
+git by log --ai --oneline -n 20
+git by log --impl claude-sonnet-5.5 --harness claude-code --stat
+git by log --human --since "30 days ago"
 
-git by prompt >> custom-agent-rules.md    # 向标准输出打印原始规则块（别名：init-skill）
+# 文件级逐行 Human vs AI 归属标注
+git by blame -L 1,60 cmd/git-by/main.go
+git by blame --json internal/probe/detect.go
+
+# 在 CI 中校验溯源合规性与团队策略（支持 by.check.* 配置键）
+git by check --strict origin/main..HEAD
+git by check --require-reviewer --allow-provider anthropic,openai --require-tool go-test --json
 ```
 
-<details>
-<summary><strong>查看内置支持的全部 30 款 Agent Harness 与目录环境变量</strong></summary>
-
-<br />
-
-- **CLI 智能体宿主（17 款）：** Antigravity (`agy`)、Claude Code (`claude`)、OpenAI Codex (`codex`)、Gemini CLI (`gemini`)、OpenCode (`opencode`)、Pi Agent (`pi`)、Oh My Pi (`omp`)、DeepSeek Harness (`dsh`)、Factory Droid (`droid`)、Amp (`amp`)、Goose (`goose`)、Crush (`crush`)、Qwen Code (`qwen`)、Kimi Code (`kimi`)、Aider (`aider`)、OpenHands (`openhands`)、Hermes Agent (`hermes`)
-- **AI IDE 与编辑器扩展（13 款）：** Cursor (`cursor`)、Windsurf (`windsurf`)、GitHub Copilot (`copilot`)、Cline (`cline`)、Roo Code (`roo`)、Kilo Code (`kilo`)、Kiro (`kiro`)、Continue (`continue`)、Trae (`trae`)、Augment (`augment`)、CodeBuddy (`codebuddy`)、JetBrains Junie (`junie`)、Zed (`zed`)
-- **自定义配置目录环境变量：** 原生识别 `$PI_CODING_AGENT_DIR`、`$OMP_CODING_AGENT_DIR`、`$CODEX_HOME`、`$COPILOT_HOME`、`$CLINE_DIR`、`$DSH_HOME`、`$KIMI_CODE_HOME` 与 `$HERMES_HOME`。
-
-</details>
-
-### 无感 Hook 模式（`hook`）
-
-习惯直接运行原生 `git commit` 或使用 IDE 图形界面提交时，可通过 Hook 模式自动注入 `by-session.json` / `GIT_BY_*` 中的 Trailers 并在提交后清理会话：
-
-```bash
-git by hook install             # 安装至当前仓库（兼容 core.hooksPath、Husky 与 Lefthook）
-git by hook install --global    # 安装至全局钩子目录（默认 ~/.config/git/hooks）
-git by hook uninstall           # 安全移除 git-by 片段并完整保留原有自定义钩子
-```
-
-> **提示：** 原生 `git commit` 配合无感 Hook 会自动写入全部规范 Trailers（并在 `git by commit` 时自动防重跳过）；若同时需要动态生成 `Author: <Name> by <model>` 作者头，请使用 `git by commit`（Git 在触发钩子前已锁定 `GIT_AUTHOR_NAME`）。
-
-### 代码溯源统计与自适应 SVG 卡片（`stats`）
+### 流式统计看板与自适应 SVG 卡片（`stats`）
 
 ```bash
 git by stats                                       # 终端可视化统计看板
-git by stats --since "2026-01-01" --top 10         # 按时间过滤并控制榜单长度
-git by stats --since "30 days ago" --json          # 导出结构化 JSON 报表
-git by stats --badge ./assets/ai-provenance.svg    # 生成深浅色自适应 SVG 卡片（--theme auto|dark|light）
+git by stats --since "2026-01-01" --trend week     # 按周追踪 AI 占比趋势
+git by stats --repos ./api,./web --normalize --format md
+git by stats --badge ./assets/ai-provenance.svg    # 深浅色自适应 SVG 卡片（--theme auto|dark|light）
+git by stats --shields ./assets/ai-badge.svg       # 紧凑单行 Shields.io 风格 SVG 徽章
 ```
 
 在 Markdown 文档中直接引用生成的卡片：
@@ -241,7 +279,9 @@ git by stats --badge ./assets/ai-provenance.svg    # 生成深浅色自适应 SV
 - **主展示模型优先级：** `Implementer[0] > Planner > Orchestrator > Committer`（自动剥离最后一个 `/` 前的厂商前缀，如 `openai/gpt-6-astra` → `gpt-6-astra`）。
 - **单主模型：** `GIT_AUTHOR_NAME` 设为 `<user.name> by <short-model-id>`（如 `XYZ1024 by gpt-6-astra`）。
 - **多 `Implementer` 协作（`M > 1`）：** `GIT_AUTHOR_NAME` 设为 `<user.name> by <first-short-model-id> & <M-1> more`。
-- **100% 人类提交身份与邮箱：** `GIT_AUTHOR_EMAIL`、`GIT_COMMITTER_NAME` 与 `GIT_COMMITTER_EMAIL` 始终保持原样不作修改。
+- **Harness-only 降级（未获取到具体模型 ID）：** `GIT_AUTHOR_NAME` 设为 `<user.name> by <harness-base>`（如 `XYZ1024 by antigravity`）。
+- **仅 Trailers 模式：** 配置 `git config by.author off`（或为 `git by commit` 传入 `--trailers-only`）可保持原始 `GIT_AUTHOR_NAME` 不变，仅写入规范 Trailers。
+- **100% 人类提交身份与邮箱：** `GIT_AUTHOR_EMAIL`、`GIT_COMMITTER_NAME` 与 `GIT_COMMITTER_EMAIL` 始终保持原样。
 
 ### 2. 标准化有序 Git Trailers
 
@@ -249,56 +289,79 @@ git by stats --badge ./assets/ai-provenance.svg    # 生成深浅色自适应 SV
 
 | 顺序 | Trailer 键名 | 格式与规则 |
 | :---: | :--- | :--- |
-| 1 | `Assisted-by` | `<harness>:<short-model-id> [tool1] [tool2]`（剥离 `@version`；未设 Harness 或工具时自动省略对应段） |
+| 1 | `Assisted-by` | `<harness>:<short-model-id> [tool1] [tool2]`（剥离 `@version`；Harness-only 降级时输出单 Token `<harness>`） |
 | 2 | `X-Agent-Orchestrator` | `<provider/model-id>` — 顶层编排与任务路由模型 |
 | 3 | `X-Agent-Planner` | `<provider/model-id>` — 架构设计与方案规划模型 |
-| 4 | `X-Agent-Implementer` | `<provider/model-id>, ...` — 逗号连接，按参与顺序去重 |
+| 4 | `X-Agent-Implementer` | `<provider/model-id>, ...` — 逗号连接，按参与顺序去重（Harness-only 降级时不输出） |
 | 5 | `X-Agent-Reviewer` | `<provider/model-id>` — 代码审查与验证模型 |
 | 6 | `X-Agent-Committer` | `<provider/model-id>` — 与唯一 `Implementer` 完全相同时自动省略降噪 |
-| 7 | `X-Agent-Harness` | `<name@version>` — 完整宿主标识（如 `claude-code@1.0.24`、`pi@1.0.0`） |
+| 7 | `X-Agent-Harness` | `<name[@version]>` — 宿主运行时标识（如 `claude-code`、`pi@1.0.0`、`antigravity`） |
 
-<details>
-<summary><strong>架构与提交流程生命周期图</strong></summary>
-
-<br />
+### 3. 运行时架构流程
 
 ```mermaid
-flowchart LR
-    subgraph Worktree["Worktree 独立隔离状态"]
-        S["by-session.json<br/>(git rev-parse --git-path)"]
-        E["GIT_BY_* 环境变量"]
-        F["CLI 参数 (--impl, --plan)"]
-    end
+flowchart TD
+    Entry["进程启动: 识别调用身份 (Unix 看 argv[0] / Windows 优先看 Exe 名)"]
+    Entry -->|"git-by"| NativeCLI["原生 git by 子命令路由 (严格校验模式)"]
+    Entry -->|"shims/git"| TopGuard["顶层 defer recover() 兜底: 任何 panic 均 Fail-Open 回退"]
 
-    S --> M["优先级合并<br/>Session &lt; Env &lt; Flags"]
-    E --> M
-    F --> M
+    TopGuard --> ShortCircuit{"GIT_BY_DISABLE=1、GIT_BY_ACTIVE=1 或超出递归深度 ?"}
+    ShortCircuit -->|"是 (零参数解析极早短路)"| FastExec["ExecRealGit: 原样透传参数、环境与控制台信号"]
+    ShortCircuit -->|"否"| ParseTop["零 I/O 扫描顶层选项 (保留前置 -C、-c、--git-dir)"]
 
-    M --> C["git by commit"]
-    C --> H1["转发原有前置钩子<br/>(pre-commit / Husky $0 安全)"]
-    H1 --> H2["prepare-commit-msg<br/>(原钩子 + interpret-trailers)"]
-    H2 --> G["原生 git commit<br/>Author: Name by model<br/>Committer: Name (100% 人类)<br/>GPG / SSH 签名"]
-    G -->|"exit == 0"| CLR["清空 by-session.json"]
-    G -->|"exit != 0"| KEEP["保留 by-session.json"]
+    ParseTop -->|"子命令 == by"| InProcessCLI["进程内直通 git by CLI (避免 Windows 锁死 shim)"]
+    ParseTop -->|"内置非 commit 白名单 (status/diff/log 等)"| FastExec
+    ParseTop -->|"未知短词 (如 ci)"| AliasCheck{"非 ! 别名且首词展开为 commit ?"}
+    AliasCheck -->|"否"| FastExec
+    AliasCheck -->|"是"| CommitGate["进入被动 commit 拦截门禁 (全程 Fail-Open)"]
+    ParseTop -->|"子命令 == commit"| CommitGate
+
+    CommitGate --> GateCheck{"含 --no-by 或只读预览标志 (-h/--dry-run/--short/--porcelain) ?"}
+    GateCheck -->|"是 (若含 --no-by 则安全剥离)"| FastExec
+    GateCheck -->|"否"| RepoCheck["按前置 -C / --git-dir / cwd 发现目标 Worktree"]
+
+    RepoCheck -->|"非仓库 / by.enabled=false / MERGE_HEAD / 含 -C 或 -c"| FastExec
+    RepoCheck -->|"正常提交或 --amend"| Probe["被动探针瀑布: 未过期 Session + Env + 最近祖先 + SESSION_ID + 消毒后静态配置"]
+
+    Probe -->|"未命中 AI 上下文 (纯人类终端)"| FastExec
+    Probe -->|"探针或临时目录异常"| WarnFallback["stderr 输出脱敏单行警告"]
+    WarnFallback --> FastExec
+    Probe -->|"命中 AI Harness 或模型"| RepoCommit["Repo.Commit: 保留前置选项与 LC_ALL/TTY，链式转发原钩子，注入 Author & Trailers 并保留 GPG/SSH 签名"]
+
+    RepoCommit -->|"exit == 0 (未过期会话)"| ClearSession["清理当前 Worktree 的 by-session.json"]
+    RepoCommit -->|"exit != 0"| KeepSession["保留 by-session.json 供修复后重试"]
 ```
-
-</details>
 
 ---
 
-## CLI 速查
+## CLI 速查与配置
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `git by setup [参数]` | 交互式或自动配置、预览、无损卸载 30 款 AI Agent 溯源规则 |
-| `git by set <role> <model> [参数]` | 在当前 Worktree 会话中记录角色、Harness 与工具 |
-| `git by status [--no-color]` | 预览合并后的多智能体分工、`Author`、`Committer` 与 `Trailers` |
-| `git by clear` | 清空当前 Worktree 暂存的溯源会话元数据 |
-| `git by commit [参数] [git 参数]` | 注入动态 `Author` 与规范 Trailers，并完整透传原生 `git commit` 参数 |
-| `git by hook <install\|uninstall>` | 安装或卸载链式安全的 `prepare-commit-msg` 与 `post-commit` 钩子 |
-| `git by stats [参数]` | 流式统计人类 vs AI 提交与代码行数占比，输出看板、JSON 或 SVG |
-| `git by prompt`（`init-skill`） | 向标准输出打印统一的 `<!-- git-by:start -->` 规则块 |
-| `git by version` / `git by help` | 查看版本号或子命令详细帮助（`git by help <command>`） |
+| `git by setup [参数]` | 部署 `~/.git-by/shims/git` 并在各 Shell 中置顶 `$PATH`（或 `--uninstall` 卸载） |
+| `git by status [--no-color]` | 展示脱敏后的实时探针、暂存会话（含剩余 TTL）及 `Author`/`Trailers` 预览 |
+| `git by doctor [参数]` | 诊断 `$PATH` 顺位、Shim 版本同步、真实 `git` 路径、探针命中与配置状态 |
+| `git by set <role> <model> [参数]` | 在当前 Worktree 的 `by-session.json` 中暂存角色、Harness 与工具 |
+| `git by unset <target>` | 从 `by-session.json` 中移除单项角色、Harness 或验证工具 |
+| `git by clear` | 清空当前 Worktree 暂存的溯源会话（`by-session.json`） |
+| `git by commit [参数] [git 参数]` | 显式严格校验提交，完整透传所有原生 `git commit` 参数 |
+| `git by log [筛选] [git 参数]` | 按 AI 角色、Harness、工具、`--ai` 或 `--human` 筛选提交历史 |
+| `git by blame [参数] [<rev>] <file>` | 逐行标注文件的 Human vs AI 归属 |
+| `git by check [参数] [range]` | 校验提交 Trailers 规范、禁用 AI `Co-authored-by` 与团队策略 |
+| `git by stats [参数] [<rev-range>]` | 流式统计人类 vs AI 提交与代码行数占比，输出看板、JSON、Markdown 或 SVG |
+| `git by completion <shell>` | 生成 Shell 自动补全脚本（`bash`、`zsh`、`fish`、`powershell`） |
+| `git by version` / `git by help [命令]` | 查看版本号或任意子命令的详细帮助 |
+
+### 逃生开关与 Git 配置项
+
+| 开关 / 配置 | 作用范围 | 行为说明 |
+| :--- | :--- | :--- |
+| `git commit --no-by ...` | 单次提交 | 由 Shim 安全剥离并直通真实 `git`，不清空 `by-session.json`（提交消息正文 `-m "--no-by"` 原样保留）。 |
+| `GIT_BY_DISABLE=1` | 进程 / Shell | 在解析任何命令行参数前即极早短路，直接透传给真实 `git`。 |
+| `git config by.enabled false` | 仓库 / 全局 / `-c` | 关闭被动 Shim 拦截（也支持单次 `git -c by.enabled=false commit`）。 |
+| `git config by.author off` | 仓库 / 全局 | 保持原始人类 `GIT_AUTHOR_NAME` 不变，仅注入规范 AI Trailers。 |
+| `git config by.sessionTTL 12h` | 仓库 / 全局 | 配置被动 Shim 读取 `by-session.json` 的过期时间（默认 `12h`，支持 Go duration 或 `<N>d`；设为 `0`/`off`/`false`/`never` 永不过期）。 |
+| `GIT_BY_HOME` | 进程 / Shell | 覆盖 Shim 默认根目录（默认为 `~/.git-by`）。 |
 
 <details>
 <summary><strong>完整命令行参数与环境变量参考</strong></summary>
@@ -306,39 +369,78 @@ flowchart LR
 <br />
 
 **`git by setup`**
-- `--global`（默认）/ `--project` — 用户全局配置 vs. 当前仓库规则文件（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.cursorrules` 等）
-- `--agent <names>` — 逗号分隔或重复传参指定目标 Harness
-- `-y, --yes` — 跳过终端交互式面板，直接按自动检测结果执行
-- `--uninstall`（别名 `--remove`）— 删除独立规则文件并从共享文件中无损剥离规则块
-- `--dry-run` — 仅预览变更计划，零磁盘写入
-- `--no-color` — 禁用终端 ANSI 颜色输出
+- `--no-path` — 仅部署或更新 `~/.git-by/shims/git`，不修改任何 Shell Profile 或 Windows 注册表
+- `--system` — 仅 Windows（需在以管理员身份运行的终端中执行）：在系统 `Machine PATH` 中置顶或移除 `%USERPROFILE%\.git-by\shims` 并广播 `WM_SETTINGCHANGE`
+- `--uninstall`（别名 `--remove`）— 删除 Shim 文件并无损剥离各配置中的 `# >>> git-by initialize >>>` 标记块
+- `--dry-run` — 仅预览变更计划，零磁盘及注册表写入
+- `--no-color` — 禁用 ANSI 颜色输出
+
+**`git by doctor`**
+- `--json` — 输出结构化 JSON 诊断报告
+- `--strict` — 发现任意警告或健康问题时以退出码 `1` 退出
+- `--no-color` — 禁用 ANSI 颜色
+
+**`git by status`**
+- `--no-color` — 禁用 ANSI 颜色
 
 **`git by set <role> <model>`**
-- `--harness <name>` — 记录宿主标识（如 `pi@1.0.0`、`agy@2.0`）
+- `--harness <name>` — 记录宿主标识（如 `claude-code@1.0.24`、`pi@1.0.0`）
 - `--tool <tool>` — 记录使用的验证或外部工具（支持重复传参或逗号分隔）
 - `--replace` — 覆盖重置已有 `implementer` / `tool` 列表而非追加
 
-**`git by commit`**
-- `--orch`, `--orchestrator <model>` / `--plan`, `--planner <model>` / `--impl`, `--implementer <model>`（可重复）/ `--rev`, `--reviewer <model>` / `--committer <model>`
-- `--harness <name>` / `--tool <tool>`（可重复）
-- `--clear-trailers` — 剥离受管 AI Trailers 与作者归属后缀（常配合 `--amend` 使用）
-- 其余所有原生 `git commit` 参数（`-m`、`-am`、`-S`、`--amend`、`--no-verify`、`-- <paths>` 等）按原序完整透传。
+**`git by unset <role|harness|tools>`**
+- `--tool <name>`（或 `git by unset tool <name>`）— 移除指定的验证工具（支持重复传参或逗号分隔）
 
-**`git by hook <install|uninstall>`**
-- `--global` — 作用于全局 `core.hooksPath`（默认 `~/.config/git/hooks`）
+**`git by commit`**
+- `--orch`、`--orchestrator <model>` / `--plan`、`--planner <model>` / `--impl`、`--implementer <model>`（可重复）/ `--rev`、`--reviewer <model>` / `--committer <model>`
+- `--harness <name>` / `--tool <tool>`（可重复）
+- `--trailers-only` — 保持人类 `Author` 姓名不变，仅写入规范 Trailers
+- `--clear-trailers` — 剥离受管 AI Trailers 与作者归属后缀（常配合 `--amend` 使用）
+- 其余所有原生 `git commit` 参数（`-m`、`-am`、`-S`、`--amend`、`--no-verify`、`--author`、`-- <paths>` 等）按原序完整透传。
+
+**`git by log`**
+- `--impl`、`--plan`、`--orch`、`--rev`、`--committer`、`--harness`、`--tool`（支持重复传参或逗号分隔）
+- `--ai` / `--human` — 仅展示 AI 归属或纯人类提交
+- `--no-color` — 禁用颜色；原生 `git log` 参数（`-n`、`--oneline`、`--format=...`、`--stat`、`-p`、`--since`、`--until`、`--author`、`--no-merges`、`--reverse`、`<rev-range>`、`-- <paths>`）完整透传。
+
+**`git by blame`**
+- `-L <start>,<end>`（可重复）、`-w`、`-M[<n>]`、`-C[<n>]`、`--first-parent`、`--root`、`--json`、`--no-color`
+
+**`git by check`**
+- `--strict`、`--require-provenance`、`--require-trailers`（`--require-trailers-on-ai`）、`--require-harness`、`--require-reviewer`、`--allow-provider <name>`、`--allow-model <id>`、`--allow-harness <name>`、`--require-tool <tool>`、`--no-merges`、`--json`、`--no-color`
+- 团队 Git 配置策略键：`by.check.require-provenance`、`by.check.require-trailers-on-ai`、`by.check.require-harness`、`by.check.require-reviewer`、`by.check.allowed-providers`、`by.check.allowed-models`、`by.check.allowed-harnesses`、`by.check.required-tools`
 
 **`git by stats`**
-- `--since <date>` — 仅分析指定日期或引用之后的提交
-- `--top <n>` — 每个角色排行榜展示的模型数量（默认 `5`）
-- `--json` — 输出机器可读 JSON 报表
-- `--badge <output.svg>` — 生成独立 SVG 统计卡片（`--theme auto|dark|light`，默认 `auto`）
-- `--no-color` — 禁用终端颜色
+- `--since <date>`、`--until <date>`、`--path <dir>`（可重复）、`--author <pattern>`、`--trend <week|month>`、`--repo <dir>`（可重复）、`--repos <d1,d2,...>`、`--normalize`、`--format <terminal|json|md>`、`--json`、`--badge <output.svg>`、`--badge-style <card|shields>`、`--shields <output.svg>`、`--theme <auto|dark|light>`、`--top <n>`（默认 `5`）、`--no-color`
 
-**环境变量（`GIT_BY_*` 与 `NO_COLOR`）**
+**`git by completion <bash|zsh|fish|powershell>`**
+- 生成适用于 `git-by` 与 `git by` 的 Shell 补全脚本。
+
+**环境变量**
 - `GIT_BY_ORCHESTRATOR`、`GIT_BY_PLANNER`、`GIT_BY_IMPLEMENTER`、`GIT_BY_REVIEWER`、`GIT_BY_COMMITTER`、`GIT_BY_HARNESS`、`GIT_BY_TOOLS`
+- `GIT_BY_DISABLE=1` — 对当前进程树全局禁用被动 Git Shim
+- `GIT_BY_HOME` — 覆盖默认 `~/.git-by` 根目录
 - `NO_COLOR` — 非空时禁用 CLI 彩色输出
 
 </details>
+
+---
+
+## 覆盖范围限制与安全边界
+
+为保持诚实、透明的工程预期，以下受操作系统进程模型或 Git 内部机制决定的固有边界特此明确说明：
+
+1. **不经过 `$PATH` Shim 的 Git 调用路径**
+   - **Git 自身派生的内部子进程：** Git 主程序启动后会自动把自身的 `--exec-path`（如 `/usr/libexec/git-core`）插到子进程 `$PATH` 最前面。因此 `git rebase --continue`、`git cherry-pick`、`git revert` 自动生成的续跑提交、Git Hooks 内部调用的 `git`、`!` 开头的 Shell 别名以及 `git-flow` 等外部扩展子命令不会再次经过 `$PATH` Shim。
+   - **非 `commit` 子命令产生的提交：** `git merge`（非快进自动合并提交）、`git am` 与 `git pull` 不会触发 `commit` 拦截门禁。
+   - **绕过 `$PATH` 的客户端：** 内嵌 `libgit2` / `go-git` 的图形客户端（如 GitHub Desktop）、在设置中硬编码了绝对路径（如 VS Code `git.path` 指向 `/usr/bin/git`）的工具，以及 Windows 未启用 `git by setup --system` 时以 `pwsh -NoProfile` 或直接 `CreateProcess("git")` 拉起的子进程。
+2. **多运行环境需分别独立安装**
+   - WSL2 各发行版、Remote-SSH 远端主机、Dev Containers 与 Docker 容器均拥有各自独立的 `$PATH` 与进程命名空间，需在对应环境内分别运行 `git by setup`，并在首次安装后重启正在运行的 IDE / Agent 进程。
+3. **Subagent 识别粒度与 AI 原生 IDE 全覆盖行为**
+   - Claude Code 派生的 Subagent 与主会话共享同一个 `CLAUDE_CODE_SESSION_ID`，因此探针解析得到的是主会话所使用的模型。
+   - 在 Cursor、Antigravity、Windsurf、Trae、Kiro 等 AI 原生 IDE 下，一旦 IDE 进程继承了 Shim `$PATH`，点击图形界面的「提交」按钮同样会被归属为该 IDE。对于不需要自动归属的仓库，可执行 `git config by.enabled false` 关闭被动拦截。
+4. **安全与可信度模型（Threat Model）**
+   - Git `Author` 头与 `Assisted-by` / `X-Agent-*` Trailers 属于开发者侧**自声明协作溯源元数据（Self-reported Provenance）**。任何具备本地提交权限的人都可以自行编辑提交信息或使用 `--no-by` 跳过。`git-by` 记录的元数据**不构成**防篡改的密码学审计证据；提交者身份的密码学真实性仍由人类开发者的 GPG / SSH 加密签名（`-S`）保障。
 
 ---
 

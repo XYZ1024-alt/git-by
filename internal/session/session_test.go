@@ -1,12 +1,14 @@
 package session_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 	"github.com/XYZ1024-alt/git-by/internal/session"
@@ -454,4 +456,162 @@ func TestUnsetRole(t *testing.T) {
 			t.Fatalf("Clear: %v", err)
 		}
 	})
+}
+
+func TestSavePersistsUpdatedAtAndLoadWithTTL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Save writes UTC RFC3339 updated_at and LoadWithTTL evaluates expiry", func(t *testing.T) {
+		sessionPath := filepath.Join(t.TempDir(), session.SessionFileName)
+		want := provenance.Metadata{
+			Implementers: []string{"anthropic/claude-sonnet-4"},
+			Harness:      "claude-code@1.0.0",
+		}
+
+		before := time.Now().UTC().Truncate(time.Second)
+		if err := session.Save(sessionPath, want); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		after := time.Now().UTC().Add(time.Second)
+
+		rawBytes, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(rawBytes, &rawMap); err != nil {
+			t.Fatalf("Unmarshal raw json: %v", err)
+		}
+		rawUpdatedAt, ok := rawMap["updated_at"].(string)
+		if !ok || rawUpdatedAt == "" {
+			t.Fatalf("expected non-empty updated_at in session JSON, got %s", string(rawBytes))
+		}
+		parsedTS, err := time.Parse(time.RFC3339, rawUpdatedAt)
+		if err != nil {
+			t.Fatalf("updated_at %q is not RFC3339: %v", rawUpdatedAt, err)
+		}
+		if parsedTS.Before(before) || parsedTS.After(after) {
+			t.Errorf("updated_at %v outside [%v, %v]", parsedTS, before, after)
+		}
+
+		// Within TTL -> not expired.
+		got, state, err := session.LoadWithTTL(sessionPath, session.DefaultTTL, parsedTS.Add(session.DefaultTTL))
+		if err != nil {
+			t.Fatalf("LoadWithTTL at boundary: %v", err)
+		}
+		if !state.Exists || state.Expired || !state.UpdatedAt.Equal(parsedTS) {
+			t.Errorf("boundary state = %+v, want Exists=true Expired=false UpdatedAt=%v", state, parsedTS)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got meta = %+v, want %+v", got, want)
+		}
+
+		// Past TTL -> expired=true, metadata still returned.
+		gotExpired, expState, err := session.LoadWithTTL(sessionPath, session.DefaultTTL, parsedTS.Add(session.DefaultTTL+time.Second))
+		if err != nil {
+			t.Fatalf("LoadWithTTL expired: %v", err)
+		}
+		if !expState.Exists || !expState.Expired || !expState.UpdatedAt.Equal(parsedTS) {
+			t.Errorf("expired state = %+v, want Exists=true Expired=true UpdatedAt=%v", expState, parsedTS)
+		}
+		if !reflect.DeepEqual(gotExpired, want) {
+			t.Errorf("expired load should still return metadata: got %+v, want %+v", gotExpired, want)
+		}
+
+		// ttl <= 0 never expires even far in the future.
+		_, noExpState, err := session.LoadWithTTL(sessionPath, 0, parsedTS.Add(1000*time.Hour))
+		if err != nil || !noExpState.Exists || noExpState.Expired {
+			t.Errorf("ttl=0 state = (%+v, %v), want Exists=true Expired=false", noExpState, err)
+		}
+		_, negTTLState, err := session.LoadWithTTL(sessionPath, -time.Hour, parsedTS.Add(1000*time.Hour))
+		if err != nil || !negTTLState.Exists || negTTLState.Expired {
+			t.Errorf("ttl<0 state = (%+v, %v), want Exists=true Expired=false", negTTLState, err)
+		}
+	})
+
+	t.Run("legacy session file without updated_at loads cleanly without expiring", func(t *testing.T) {
+		sessionPath := filepath.Join(t.TempDir(), session.SessionFileName)
+		legacyJSON := `{"implementers":["openai/gpt-5"],"harness":"codex"}`
+		if err := os.WriteFile(sessionPath, []byte(legacyJSON), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+
+		got, state, err := session.LoadWithTTL(sessionPath, session.DefaultTTL, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("LoadWithTTL legacy: %v", err)
+		}
+		if !state.Exists || state.Expired || !state.UpdatedAt.IsZero() {
+			t.Errorf("legacy state = %+v, want Exists=true Expired=false UpdatedAt=zero", state)
+		}
+		if !reflect.DeepEqual(got.Implementers, []string{"openai/gpt-5"}) || got.Harness != "codex" {
+			t.Errorf("legacy meta = %+v", got)
+		}
+	})
+
+	t.Run("missing and corrupt files", func(t *testing.T) {
+		missingPath := filepath.Join(t.TempDir(), "missing.json")
+		meta, state, err := session.LoadWithTTL(missingPath, session.DefaultTTL, time.Now().UTC())
+		if err != nil || state.Exists || state.Expired || !meta.IsEmpty() {
+			t.Errorf("missing file = (%+v, %+v, %v)", meta, state, err)
+		}
+
+		corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+		if err := os.WriteFile(corruptPath, []byte("{bad"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		_, corruptState, err := session.LoadWithTTL(corruptPath, session.DefaultTTL, time.Now().UTC())
+		if err == nil || !corruptState.Exists {
+			t.Errorf("corrupt file = (%+v, %v), want Exists=true and error", corruptState, err)
+		}
+	})
+}
+
+func TestParseTTL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw  string
+		want time.Duration
+		ok   bool
+	}{
+		{"", session.DefaultTTL, true},
+		{"   ", session.DefaultTTL, true},
+		{"0", 0, true},
+		{"off", 0, true},
+		{"OFF", 0, true},
+		{"false", 0, true},
+		{"False", 0, true},
+		{"never", 0, true},
+		{"NEVER", 0, true},
+		{"0s", 0, true},
+		{"0d", 0, true},
+		{"30m", 30 * time.Minute, true},
+		{"12h", 12 * time.Hour, true},
+		{"1h30m", 90 * time.Minute, true},
+		{"1d", 24 * time.Hour, true},
+		{"7d", 7 * 24 * time.Hour, true},
+		{"2D", 48 * time.Hour, true},
+		{"1.5d", 36 * time.Hour, true},
+		{"-1h", 0, false},
+		{"-1d", 0, false},
+		{"d", 0, false},
+		{"abc", 0, false},
+		{"12", 0, false},
+		{"NaNd", 0, false},
+		{"Infd", 0, false},
+		{"999999999999d", 0, false},
+	}
+
+	for _, tc := range cases {
+		got, err := session.ParseTTL(tc.raw)
+		if tc.ok && err != nil {
+			t.Errorf("ParseTTL(%q) unexpected error: %v", tc.raw, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("ParseTTL(%q) expected error, got %v", tc.raw, got)
+		}
+		if tc.ok && got != tc.want {
+			t.Errorf("ParseTTL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
 }

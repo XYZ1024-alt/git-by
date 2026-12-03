@@ -3,7 +3,6 @@
 package e2e
 
 import (
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -191,159 +190,80 @@ func TestTier4_T4_02_LinuxKernelStrictAuthorCompliance(t *testing.T) {
 
 func TestTier4_T4_03_DeterministicAgentSandboxZeroMCP(t *testing.T) {
 	env := NewTestEnv(t)
-	repo := env.InitRepo("t4-03")
+	shimDir, _ := env.InstallShim(t)
+	shimEnv := env.WithShimFirstPATH(shimDir)
+	repo := shimEnv.InitRepo("t4-03")
 	repo.CommitHuman(t, "README.md", "# Sandbox\n", "chore: init")
 
-	// Pre-existing custom Claude Code settings + hook that MUST be preserved.
-	const preExistingClaude = `{
-  "permissions": {
-    "allow": [
-      "Bash(go test:*)"
-    ]
-  },
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Edit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "echo user-custom-hook"
-          }
-        ]
-      }
-    ]
-  }
-}
-`
-	repo.WriteFile(t, ".claude/settings.json", preExistingClaude)
-
-	hookFlag := discoverSetupHooksFlag(t, env)
-	repo.MustGitBy(t, "setup", "--project", "--agent", "claude,cursor,pi", hookFlag, "--yes")
-
-	// 1) Verify Claude settings preserved user config + added PreToolUse hook.
-	claudeSettingsRaw := repo.ReadFile(t, ".claude/settings.json")
-	var claudeSettings map[string]any
-	AssertValidJSON(t, []byte(claudeSettingsRaw), &claudeSettings)
-	if !strings.Contains(claudeSettingsRaw, "Bash(go test:*)") || !strings.Contains(claudeSettingsRaw, "echo user-custom-hook") {
-		t.Errorf("setup overwrote pre-existing .claude/settings.json custom keys:\n%s", claudeSettingsRaw)
-	}
-	claudeCmd := w4PickGitByHookCommand(t, w4ExtractHookCommands(t, []byte(claudeSettingsRaw)), ".claude/settings.json")
-
-	// 2) Verify Cursor hooks.json valid + extracted hook command.
-	cursorHooksRaw := repo.ReadFile(t, ".cursor/hooks.json")
-	var cursorHooks map[string]any
-	AssertValidJSON(t, []byte(cursorHooksRaw), &cursorHooks)
-	if !strings.Contains(cursorHooksRaw, "beforeShellExecution") {
-		t.Errorf(".cursor/hooks.json missing beforeShellExecution:\n%s", cursorHooksRaw)
-	}
-	cursorCmd := w4PickGitByHookCommand(t, w4ExtractHookCommands(t, []byte(cursorHooksRaw)), ".cursor/hooks.json")
-
-	// 3) Verify Pi Agent .ts extension installed under .pi/
-	var piExtFiles []string
-	piDir := filepath.Join(repo.Dir, ".pi")
-	if info, err := os.Stat(piDir); err == nil && info.IsDir() {
-		_ = filepath.WalkDir(piDir, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".ts") {
-				piExtFiles = append(piExtFiles, path)
-			}
-			return nil
-		})
-	}
-	if len(piExtFiles) == 0 {
-		t.Fatalf("expected Pi Agent .ts extension file under %s", piDir)
-	}
-	piExtBytes, err := os.ReadFile(piExtFiles[0])
-	if err != nil {
-		t.Fatalf("read Pi extension %s: %v", piExtFiles[0], err)
-	}
-	if !strings.Contains(string(piExtBytes), "git by") && !strings.Contains(string(piExtBytes), "git-by") {
-		t.Errorf("Pi extension %s does not invoke git-by:\n%s", piExtFiles[0], string(piExtBytes))
-	}
-
-	// 4) Zero MCP across all generated config/rule files.
-	for _, rel := range []string{".claude/settings.json", ".cursor/hooks.json", "CLAUDE.md", ".cursorrules", "AGENTS.md"} {
-		full := filepath.Join(repo.Dir, filepath.FromSlash(rel))
-		if b, err := os.ReadFile(full); err == nil {
-			lower := strings.ToLower(string(b))
-			if strings.Contains(lower, "mcp") || strings.Contains(lower, "mcpservers") {
-				t.Errorf("generated file %s contains forbidden MCP reference:\n%s", rel, string(b))
-			}
+	// 1) Zero-MCP verification on setup/help/doctor outputs.
+	for _, args := range [][]string{{"help"}, {"setup", "--help"}, {"doctor", "--no-color"}} {
+		res := repo.GitBy(args...)
+		res.RequireSuccess(t, "git by "+strings.Join(args, " "))
+		// Redact t.TempDir() path because it embeds this test's own function name ("...ZeroMCP").
+		sanitized := strings.ReplaceAll(res.Combined(), env.Root, "<TMP>")
+		sanitized = strings.ReplaceAll(sanitized, filepath.ToSlash(env.Root), "<TMP>")
+		if strings.Contains(strings.ToLower(sanitized), "mcp") {
+			t.Errorf("git by %v contains forbidden MCP reference:\n%s", args, res.Combined())
 		}
 	}
-	if strings.Contains(strings.ToLower(string(piExtBytes)), "mcp") {
-		t.Errorf("Pi extension contains forbidden MCP reference:\n%s", string(piExtBytes))
+
+	// 2) Doctor verifies healthy shim setup.
+	docOut := repo.MustGitBy(t, "doctor", "--strict", "--no-color")
+	if !strings.Contains(docOut, "All health checks passed") {
+		t.Errorf("doctor failed health check on fresh shim setup:\n%s", docOut)
 	}
 
-	// 5) Doctor verifies healthy setup.
-	docOut := repo.MustGitBy(t, "doctor", "--no-color")
-	if strings.Contains(strings.ToLower(docOut), "drift") {
-		t.Errorf("doctor reported unexpected drift after fresh setup:\n%s", docOut)
-	}
-
-	// 6) Simulate Claude Code PreToolUse intercepting plain `git commit -m "wip"`.
-	claudePayload := `{"session_id":"c1","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git commit -m \"wip\""},"model":"anthropic/claude-sonnet-5.5"}`
-	claudeEnv := map[string]string{
-		"ANTHROPIC_MODEL": "anthropic/claude-sonnet-5.5",
-		"CLAUDE_MODEL":    "anthropic/claude-sonnet-5.5",
-	}
-	claudeRes := w4RunExtractedHook(t, repo, claudeEnv, claudePayload, claudeCmd)
-	assertHookIntercepted(t, "T4-03 Claude PreToolUse hook on plain git commit", claudeRes)
-	sess1, ok1 := repo.ReadSession(t)
-	if !ok1 {
-		t.Fatalf("Claude hook did not populate by-session.json")
-	}
-	if h, _ := sess1["harness"].(string); !strings.Contains(strings.ToLower(h), "claude") {
-		t.Errorf("expected claude harness in session, got %v", sess1)
-	}
-	if len(w4SliceStrings(sess1, "implementers")) == 0 {
-		t.Errorf("expected Claude hook to populate implementer model from env/payload, got %v", sess1)
-	}
-
+	// 3) Transparent plain `git commit` inside Claude Code environment.
 	repo.WriteFile(t, "sandbox.go", "package sandbox\nfunc Claude() {}\n")
 	repo.MustGit(t, "add", "sandbox.go")
-	repo.MustGitBy(t, "commit", "-m", "feat: claude sandbox")
+	shimEnv.RunGit(repo.Dir, map[string]string{
+		"CLAUDECODE":      "1",
+		"ANTHROPIC_MODEL": "anthropic/claude-sonnet-5.5",
+	}, "", "commit", "-m", "feat: claude sandbox").RequireSuccess(t, "claude shim commit")
 
-	// 7) Simulate Cursor beforeShellExecution intercepting plain `git commit -m "wip2"`.
-	cursorPayload := `{"conversation_id":"cur1","hook_event_name":"beforeShellExecution","command":"git commit -m \"wip2\"","model":"openai/gpt-6-astra"}`
-	cursorEnv := map[string]string{
-		"CURSOR_MODEL": "openai/gpt-6-astra",
-	}
-	cursorRes := w4RunExtractedHook(t, repo, cursorEnv, cursorPayload, cursorCmd)
-	assertHookIntercepted(t, "T4-03 Cursor beforeShellExecution hook on plain git commit", cursorRes)
-	sess2, ok2 := repo.ReadSession(t)
-	if !ok2 {
-		t.Fatalf("Cursor hook did not populate by-session.json")
-	}
-	if h, _ := sess2["harness"].(string); !strings.Contains(strings.ToLower(h), "cursor") {
-		t.Errorf("expected cursor harness in session, got %v", sess2)
-	}
-	if len(w4SliceStrings(sess2, "implementers")) == 0 {
-		t.Errorf("expected Cursor hook to populate implementer model from env/payload, got %v", sess2)
-	}
+	// 4) Transparent plain `git commit` inside Codex environment.
+	repo.WriteFile(t, "codex.go", "package sandbox\nfunc Codex() {}\n")
+	repo.MustGit(t, "add", "codex.go")
+	shimEnv.RunGit(repo.Dir, map[string]string{
+		"CODEX_SANDBOX": "workspace-write",
+		"OPENAI_MODEL":  "openai/gpt-6-astra",
+	}, "", "commit", "-m", "feat: codex sandbox").RequireSuccess(t, "codex shim commit")
 
+	// 5) Transparent plain `git commit` inside harness-only Cursor IDE environment.
 	repo.WriteFile(t, "cursor.go", "package sandbox\nfunc Cursor() {}\n")
 	repo.MustGit(t, "add", "cursor.go")
-	repo.MustGitBy(t, "commit", "-m", "feat: cursor sandbox")
+	shimEnv.RunGit(repo.Dir, map[string]string{
+		"CURSOR_AGENT": "1",
+	}, "", "commit", "-m", "feat: cursor sandbox").RequireSuccess(t, "cursor shim commit")
 
-	// 8) Stats attributes both commits to their respective harnesses and models.
+	cursorShow := repo.CommitShow(t, "HEAD")
+	if !strings.Contains(cursorShow, "Alice Lovelace by cursor") || !strings.Contains(cursorShow, "Assisted-by: cursor") {
+		t.Errorf("expected harness-only attribution for cursor commit:\n%s", cursorShow)
+	}
+	if strings.Contains(cursorShow, "X-Agent-Implementer:") {
+		t.Errorf("harness-only cursor commit must not forge X-Agent-Implementer:\n%s", cursorShow)
+	}
+
+	// 6) Stats attributes all 3 AI commits accurately without polluting Implementers with harness names.
 	statsJSON := repo.MustGitBy(t, "stats", "--json")
 	var rep w4StatsJSON
 	AssertValidJSON(t, []byte(statsJSON), &rep)
-	if rep.AI.Commits != 2 {
-		t.Errorf("expected 2 AI commits in stats, got %d:\n%s", rep.AI.Commits, statsJSON)
+	if rep.AI.Commits != 3 {
+		t.Errorf("expected 3 AI commits in stats, got %d:\n%s", rep.AI.Commits, statsJSON)
 	}
-	if _, ok := w4FindMetric(rep.Harnesses, "claude"); !ok {
-		t.Errorf("stats missing claude harness: %+v", rep.Harnesses)
-	}
-	if _, ok := w4FindMetric(rep.Harnesses, "cursor"); !ok {
-		t.Errorf("stats missing cursor harness: %+v", rep.Harnesses)
+	for _, h := range []string{"claude-code", "codex", "cursor"} {
+		if _, ok := w4FindMetric(rep.Harnesses, h); !ok {
+			t.Errorf("stats missing harness %q: %+v", h, rep.Harnesses)
+		}
 	}
 	if _, ok := w4FindMetric(rep.Implementers, "claude-sonnet-5.5"); !ok {
 		t.Errorf("stats missing claude-sonnet-5.5: %+v", rep.Implementers)
 	}
 	if _, ok := w4FindMetric(rep.Implementers, "gpt-6-astra"); !ok {
 		t.Errorf("stats missing gpt-6-astra: %+v", rep.Implementers)
+	}
+	if _, leaked := w4FindMetric(rep.Implementers, "cursor"); leaked {
+		t.Errorf("harness-only cursor polluted stats.implementers: %+v", rep.Implementers)
 	}
 }
 
@@ -572,45 +492,32 @@ func TestTier4_T4_05_MultiRepoProfileREADMEAndOnboarding(t *testing.T) {
 		}
 	}
 
-	// 3) Global agent rule install -> drift -> doctor diagnostic -> setup repair
-	env.MakeDirInHome(t, ".claude")
-	env.RunGitBy(env.WorkRoot, nil, "", "setup", "--global", "--agent", "claude", "--yes").RequireSuccess(t, "global setup claude")
+	// 3) Global shim install -> version drift -> doctor diagnostic -> setup repair
+	shimDir, _ := env.InstallShim(t)
+	shimEnv := env.WithShimFirstPATH(shimDir)
 
-	origRule := env.ReadHomeFile(t, ".claude/rules/git-by.md")
-	docClean := env.RunGitBy(env.WorkRoot, nil, "", "doctor", "--no-color")
-	docClean.RequireSuccess(t, "doctor clean global")
-	if strings.Contains(strings.ToLower(docClean.Stdout), "drift") {
-		t.Errorf("doctor falsely flagged clean global rule:\n%s", docClean.Stdout)
+	docClean := shimEnv.RunGitBy(env.WorkRoot, nil, "", "doctor", "--strict", "--no-color")
+	docClean.RequireSuccess(t, "doctor clean global shim")
+
+	// Mutate shim-version to simulate upgrade lag.
+	env.WriteHomeFile(t, ".git-by/shim-version", "0.0.1-stale\n")
+	docDrifted := shimEnv.RunGitBy(env.WorkRoot, nil, "", "doctor", "--strict", "--no-color")
+	docDrifted.RequireFailure(t, "doctor --strict stale shim version")
+	if !strings.Contains(strings.ToLower(docDrifted.Combined()), "mismatch") {
+		t.Errorf("doctor failed to flag stale shim version:\n%s", docDrifted.Combined())
 	}
 
-	// Mutate global rule to simulate drift.
-	driftedRule := strings.Replace(origRule, "## Git Commit Provenance", "## Mutated Global Rule", 1)
-	if driftedRule == origRule {
-		t.Fatalf("failed to mutate global claude rule for drift test")
-	}
-	env.WriteHomeFile(t, ".claude/rules/git-by.md", driftedRule)
-
-	docDrifted := env.RunGitBy(env.WorkRoot, nil, "", "doctor", "--no-color")
-	lowerDrift := strings.ToLower(docDrifted.Combined())
-	if !strings.Contains(lowerDrift, "drift") && !strings.Contains(lowerDrift, "diff") && !strings.Contains(lowerDrift, "modified") && !strings.Contains(lowerDrift, "outdated") {
-		t.Errorf("doctor failed to flag global claude rule drift:\n%s", docDrifted.Combined())
-	}
-
-	// Repair via setup --global --agent claude --yes
-	env.RunGitBy(env.WorkRoot, nil, "", "setup", "--global", "--agent", "claude", "--yes").RequireSuccess(t, "repair global claude")
-	if repaired := env.ReadHomeFile(t, ".claude/rules/git-by.md"); repaired != origRule {
-		t.Errorf("global setup repair did not restore pristine rule")
-	}
-	docRepaired := env.RunGitBy(env.WorkRoot, nil, "", "doctor", "--no-color")
+	// Repair via `git by setup --no-path` (routed through shim itself!).
+	shimEnv.RunGitBy(env.WorkRoot, nil, "", "setup", "--no-path", "--no-color").RequireSuccess(t, "repair shim via git by setup")
+	docRepaired := shimEnv.RunGitBy(env.WorkRoot, nil, "", "doctor", "--strict", "--no-color")
 	docRepaired.RequireSuccess(t, "doctor after repair")
-	if strings.Contains(strings.ToLower(docRepaired.Stdout), "drift") {
-		t.Errorf("doctor still reports drift after global repair:\n%s", docRepaired.Stdout)
-	}
 }
 
 func TestTier4_T4_06_ParallelWorktreeSwarmHuskyForwarding(t *testing.T) {
 	env := NewTestEnv(t)
-	mainRepo := env.InitRepo("t4-06-main")
+	shimDir, _ := env.InstallShim(t)
+	shimEnv := env.WithShimFirstPATH(shimDir)
+	mainRepo := shimEnv.InitRepo("t4-06-main")
 	mainRepo.CommitHuman(t, "README.md", "# Swarm\n", "chore: init")
 
 	// Set up shared Husky-style hooksPath with a pre-commit hook verifying $0 and exit code propagation.
@@ -628,9 +535,8 @@ exit 0
 `)
 
 	mainRepo.MustGit(t, "config", "core.hooksPath", filepath.ToSlash(huskyDir))
-	mainRepo.MustGitBy(t, "hook", "install")
 
-	// Verify Husky pre-commit stayed intact alongside git-by prepare-commit-msg & post-commit.
+	// Verify Husky pre-commit stayed completely untouched (no persistent hook installation).
 	if _, err := os.Stat(preCommitPath); err != nil {
 		t.Fatalf("expected .husky/pre-commit to remain intact: %v", err)
 	}
@@ -646,8 +552,8 @@ exit 0
 	// 1) Husky failure propagation in wt2 must preserve wt2 session and abort commit.
 	wt2.WriteFile(t, "agent2.go", "package swarm\n// FAIL_HUSKY\nfunc Agent2() {}\n")
 	wt2.MustGit(t, "add", "agent2.go")
-	failRes := wt2.GitBy("commit", "-m", "feat: agent2 attempt 1")
-	failRes.RequireFailure(t, "Husky pre-commit failure propagation")
+	failRes := wt2.Git("commit", "-m", "feat: agent2 attempt 1")
+	failRes.RequireFailure(t, "Husky pre-commit failure propagation via PATH shim")
 	if !strings.Contains(failRes.Combined(), "husky pre-commit rejected FAIL_HUSKY") {
 		t.Errorf("expected Husky pre-commit rejection message in output, got:\n%s", failRes.Combined())
 	}
@@ -655,10 +561,10 @@ exit 0
 		t.Fatalf("wt2 by-session.json was cleared on failed Husky pre-commit")
 	}
 
-	// 2) Fix agent2.go and commit in wt2; commit agent1.go in mainRepo.
+	// 2) Fix agent2.go and commit via plain `git commit` (PATH shim) in wt2; commit via `git by commit` in mainRepo.
 	wt2.WriteFile(t, "agent2.go", "package swarm\nfunc Agent2() {}\n")
 	wt2.MustGit(t, "add", "agent2.go")
-	wt2.MustGitBy(t, "commit", "-m", "feat: agent2 work")
+	wt2.MustGit(t, "commit", "-m", "feat: agent2 work")
 
 	mainRepo.WriteFile(t, "agent1.go", "package swarm\nfunc Agent1() {}\n")
 	mainRepo.MustGit(t, "add", "agent1.go")
@@ -710,9 +616,9 @@ exit 0
 		{"main", mainRepo, "feat: agent1 work"},
 		{"wt2", wt2, "feat: agent2 work"},
 	} {
-		doc := pair.r.MustGitBy(t, "doctor", "--no-color")
-		if !strings.Contains(strings.ToLower(doc), "hook") || !strings.Contains(doc, ".husky") {
-			t.Errorf("%s doctor did not report .husky hooksPath:\n%s", pair.name, doc)
+		doc := pair.r.MustGitBy(t, "doctor", "--strict", "--no-color")
+		if !strings.Contains(doc, "All health checks passed") {
+			t.Errorf("%s doctor did not pass health checks:\n%s", pair.name, doc)
 		}
 		pair.r.MustGitBy(t, "check", "HEAD~1..HEAD")
 		logAI := pair.r.MustGitBy(t, "log", "--ai", "--oneline")

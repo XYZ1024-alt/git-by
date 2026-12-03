@@ -4,15 +4,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/XYZ1024-alt/git-by/internal/provenance"
 )
 
-const SessionFileName = "by-session.json"
+const (
+	SessionFileName = "by-session.json"
+	DefaultTTL      = 12 * time.Hour
+)
 
 const (
 	EnvOrchestrator = "GIT_BY_ORCHESTRATOR"
@@ -24,35 +29,142 @@ const (
 	EnvTools        = "GIT_BY_TOOLS"
 )
 
-// Load reads provenance metadata from sessionFilePath.
+// LoadState reports existence, timestamp, and TTL expiration status for a loaded session file.
+type LoadState struct {
+	Exists    bool
+	Expired   bool
+	UpdatedAt time.Time
+}
+
+type sessionEnvelope struct {
+	provenance.Metadata
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// Load reads provenance metadata from sessionFilePath without TTL expiration.
 // If sessionFilePath does not exist, it returns an empty Metadata, exists=false, and err=nil.
 func Load(sessionFilePath string) (meta provenance.Metadata, exists bool, err error) {
+	meta, state, err := LoadWithTTL(sessionFilePath, 0, time.Time{})
+	return meta, state.Exists, err
+}
+
+// LoadWithTTL reads provenance metadata from sessionFilePath and checks expiration against ttl and now.
+// When ttl <= 0, expiration is disabled. When updated_at is present and now.Sub(updatedAt) > ttl,
+// the parsed metadata is returned along with state.Expired = true.
+func LoadWithTTL(sessionFilePath string, ttl time.Duration, now time.Time) (provenance.Metadata, LoadState, error) {
 	var data []byte
-	err = retryOnSharingViolation(func() error {
+	err := retryOnSharingViolation(func() error {
 		var readErr error
 		data, readErr = os.ReadFile(sessionFilePath)
 		return readErr
 	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return provenance.Metadata{}, false, nil
+			return provenance.Metadata{}, LoadState{}, nil
 		}
-		return provenance.Metadata{}, false, fmt.Errorf("read session file %s: %w", sessionFilePath, err)
+		return provenance.Metadata{}, LoadState{}, fmt.Errorf("read session file %s: %w", sessionFilePath, err)
 	}
-	if err := json.Unmarshal(data, &meta); err != nil {
-		return provenance.Metadata{}, true, fmt.Errorf("parse session file %s: %w", sessionFilePath, err)
+
+	var env sessionEnvelope
+	if err := json.Unmarshal(data, &env); err != nil {
+		return provenance.Metadata{}, LoadState{Exists: true}, fmt.Errorf("parse session file %s: %w", sessionFilePath, err)
 	}
-	return meta, true, nil
+
+	state := LoadState{Exists: true}
+	if rawTS := strings.TrimSpace(env.UpdatedAt); rawTS != "" {
+		if ts, parseErr := parseSessionTimestamp(rawTS); parseErr == nil {
+			state.UpdatedAt = ts
+			if ttl > 0 {
+				refNow := now
+				if refNow.IsZero() {
+					refNow = time.Now().UTC()
+				}
+				if refNow.Sub(ts) > ttl {
+					state.Expired = true
+				}
+			}
+		}
+	}
+	return env.Metadata, state, nil
 }
 
-// Save writes provenance metadata atomically to sessionFilePath via a temporary file in the same directory.
+// ParseTTL parses a session TTL duration configuration string.
+// Empty string returns DefaultTTL; "0", "off", "false", and "never" disable expiration (0).
+// Supports standard Go durations (time.ParseDuration) as well as "<N>d" days shorthand.
+func ParseTTL(raw string) (time.Duration, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "":
+		return DefaultTTL, nil
+	case "0", "off", "false", "never":
+		return 0, nil
+	}
+
+	if strings.HasSuffix(s, "d") {
+		numStr := s[:len(s)-1]
+		if numStr == "" {
+			return 0, fmt.Errorf("invalid session TTL %q", raw)
+		}
+		const dayDur = 24 * time.Hour
+		const maxDays = math.MaxInt64 / int64(dayDur)
+		if days, err := strconv.ParseInt(numStr, 10, 64); err == nil {
+			if days < 0 {
+				return 0, fmt.Errorf("invalid session TTL %q: duration must be non-negative", raw)
+			}
+			if days > maxDays {
+				return 0, fmt.Errorf("invalid session TTL %q: duration overflow", raw)
+			}
+			return time.Duration(days) * dayDur, nil
+		}
+		if fDays, err := strconv.ParseFloat(numStr, 64); err == nil {
+			if math.IsNaN(fDays) || math.IsInf(fDays, 0) || fDays < 0 {
+				return 0, fmt.Errorf("invalid session TTL %q: duration must be non-negative", raw)
+			}
+			if fDays > float64(maxDays) {
+				return 0, fmt.Errorf("invalid session TTL %q: duration overflow", raw)
+			}
+			d := time.Duration(fDays * float64(dayDur))
+			if d < 0 {
+				return 0, fmt.Errorf("invalid session TTL %q: duration overflow", raw)
+			}
+			return d, nil
+		}
+		return 0, fmt.Errorf("invalid session TTL %q", raw)
+	}
+
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid session TTL %q: %w", raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid session TTL %q: duration must be non-negative", raw)
+	}
+	return d, nil
+}
+
+func parseSessionTimestamp(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("invalid RFC3339 timestamp %q", raw)
+}
+
+// Save writes provenance metadata atomically to sessionFilePath via a temporary file in the same directory,
+// persisting an updated_at UTC RFC3339 timestamp alongside the metadata fields.
 func Save(sessionFilePath string, meta provenance.Metadata) error {
 	dir := filepath.Dir(sessionFilePath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create session dir %s: %w", dir, err)
 	}
 
-	payload, err := json.MarshalIndent(meta, "", "  ")
+	env := sessionEnvelope{
+		Metadata:  meta,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	payload, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal session metadata: %w", err)
 	}

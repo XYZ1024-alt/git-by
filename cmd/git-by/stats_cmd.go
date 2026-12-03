@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/XYZ1024-alt/git-by/internal/git"
 	"github.com/XYZ1024-alt/git-by/internal/stats"
 )
 
@@ -379,12 +378,11 @@ func (a *App) cmdStats(args []string) int {
 			return 1
 		}
 	} else {
-		repo, err := git.Discover(a.workDir)
+		repo, err := a.discoverRepo()
 		if err != nil {
 			fmt.Fprintf(a.stderr, "git-by stats: %v\n", err)
 			return 1
 		}
-		repo.LookupEnv = a.lookupEnv
 
 		report, err = stats.Collect(repo.WorkDir, opts)
 		if err != nil {
