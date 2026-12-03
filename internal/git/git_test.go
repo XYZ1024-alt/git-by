@@ -33,12 +33,14 @@ func setupTestRepo(t *testing.T) testEnv {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(home, ".gitconfig"))
 	t.Setenv("GIT_CEILING_DIRECTORIES", root)
-	// Clear any ambient git env vars that could interfere with tests.
+	// Clear any ambient git env vars that could interfere with tests, and disable
+	// any host PATH git-by shim so fixture commits stay untouched.
 	t.Setenv("GIT_AUTHOR_NAME", "")
 	t.Setenv("GIT_AUTHOR_EMAIL", "")
 	t.Setenv("GIT_COMMITTER_NAME", "")
 	t.Setenv("GIT_COMMITTER_EMAIL", "")
 	t.Setenv("GIT_BY_ACTIVE", "")
+	t.Setenv("GIT_BY_DISABLE", "1")
 
 	// Unset empty GIT_AUTHOR_* / GIT_COMMITTER_* so Git falls back to config naturally.
 	_ = os.Unsetenv("GIT_AUTHOR_NAME")
