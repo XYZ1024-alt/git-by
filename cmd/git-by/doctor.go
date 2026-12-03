@@ -137,6 +137,16 @@ func (a *App) cmdDoctor(args []string) int {
 		}
 	}
 
+	if diag.GlobalHooksActive && !diag.CommitMsgHookExists {
+		issues = append(issues, fmt.Sprintf("global core.hooksPath points to %s but managed commit-msg hook is missing (run 'git by setup')", diag.HooksDir))
+	} else if !diag.GlobalHooksActive && diag.CommitMsgHookExists {
+		if diag.GlobalHooksPath != "" {
+			issues = append(issues, fmt.Sprintf("global hooks exist at %s but git config --global core.hooksPath is set to %s (run 'git by setup')", diag.HooksDir, diag.GlobalHooksPath))
+		} else {
+			issues = append(issues, fmt.Sprintf("global hooks exist at %s but git config --global core.hooksPath is unset (run 'git by setup')", diag.HooksDir))
+		}
+	}
+
 	repo, discoverErr := a.discoverRepo()
 	inRepo := discoverErr == nil
 
@@ -348,8 +358,8 @@ func (a *App) cmdDoctor(args []string) int {
 		fmt.Fprintf(a.stdout, "    %s Active in $PATH: %s not found ahead of system git\n", p.yellow("[WARN]"), diag.ShimDir)
 	}
 
-	// 2. Downstream Real Git & Shell Profiles
-	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("2. Real Git & Shell Profiles"))
+	// 2. Downstream Real Git, Global Hooks & Shell Profiles
+	fmt.Fprintf(a.stdout, "\n  %s\n", p.bold("2. Real Git, Global Hooks & Shell Profiles"))
 	if diag.RealGitPath != "" {
 		verSuffix := ""
 		if realGitVersion != "" {
@@ -358,6 +368,24 @@ func (a *App) cmdDoctor(args []string) int {
 		fmt.Fprintf(a.stdout, "    %s Real git: %s%s\n", p.boldGreen("[OK]"), diag.RealGitPath, verSuffix)
 	} else {
 		fmt.Fprintf(a.stdout, "    %s Real git: not found (%s)\n", p.yellow("[FAIL]"), diag.RealGitError)
+	}
+	switch {
+	case diag.GlobalHooksActive && diag.CommitMsgHookExists:
+		chainNote := ""
+		if diag.PreviousHooksPath != "" {
+			chainNote = "; chaining " + diag.PreviousHooksPath
+		}
+		fmt.Fprintf(a.stdout, "    %s Global hooks: %s (core.hooksPath active%s)\n", p.boldGreen("[OK]"), diag.HooksDir, chainNote)
+	case diag.GlobalHooksActive && !diag.CommitMsgHookExists:
+		fmt.Fprintf(a.stdout, "    %s Global hooks: %s (commit-msg missing; run 'git by setup')\n", p.yellow("[FAIL]"), diag.HooksDir)
+	case !diag.GlobalHooksActive && diag.CommitMsgHookExists:
+		cur := "unset"
+		if diag.GlobalHooksPath != "" {
+			cur = diag.GlobalHooksPath
+		}
+		fmt.Fprintf(a.stdout, "    %s Global hooks: %s (installed, but core.hooksPath is %s; run 'git by setup')\n", p.yellow("[WARN]"), diag.HooksDir, cur)
+	default:
+		fmt.Fprintf(a.stdout, "    %s Global hooks: not configured (run 'git by setup' for gitoxide/libgit2 fallback)\n", p.dim("[INFO]"))
 	}
 	configuredProfiles := 0
 	for _, prof := range diag.Profiles {
@@ -493,9 +521,9 @@ func (a *App) printDoctorHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
   git by doctor [--json] [--no-color] [--strict] [-h | --help]
 
-Diagnoses git-by PATH shim installation health:
+Diagnoses git-by PATH shim and global hooks fallback health:
   1. Checks git-by and ~/.git-by/shims/git presence, version match, and $PATH precedence
-  2. Verifies downstream real git binary and managed shell profile blocks
+  2. Verifies downstream real git binary, ~/.git-by/hooks global fallback, and shell profiles
   3. Reports live passive environment probe results (sanitized: keys/names only)
   4. Reports worktree by-session.json (with TTL), GIT_BY_* env, by.enabled, and by.author
 

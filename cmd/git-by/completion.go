@@ -155,7 +155,7 @@ _git_by() {
             ;;
         setup)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=($(compgen -W "--no-path --system --uninstall --remove --dry-run --no-color -h --help" -- "${cur}"))
+                COMPREPLY=($(compgen -W "--no-path --no-hooks --system --uninstall --remove --dry-run --no-color -h --help" -- "${cur}"))
             fi
             ;;
         completion)
@@ -339,9 +339,10 @@ _git-by() {
             ;;
         setup)
             _arguments \
-                '--no-path[Install or remove only the shim binary]' \
+                '--no-path[Skip editing shell profiles]' \
+                '--no-hooks[Skip installing global hooks fallback]' \
                 '--system[Windows only: update Machine PATH (Administrator)]' \
-                '(--uninstall --remove)'{--uninstall,--remove}'[Remove shim and shell profile blocks]' \
+                '(--uninstall --remove)'{--uninstall,--remove}'[Remove shim, global hooks, and shell profile blocks]' \
                 '--dry-run[Preview changes]' \
                 '--no-color[Disable ANSI colors]' \
                 '(-h --help)'{-h,--help}'[Show help]'
@@ -517,9 +518,10 @@ func renderFishCompletion() string {
 	writeFlag("stats", "help", "h", "Show help", "")
 
 	// setup
-	writeFlag("setup", "no-path", "", "Install or remove only the shim binary", "")
+	writeFlag("setup", "no-path", "", "Skip editing shell profiles", "")
+	writeFlag("setup", "no-hooks", "", "Skip installing global hooks fallback", "")
 	writeFlag("setup", "system", "", "Windows only: update Machine PATH (Administrator)", "")
-	writeFlag("setup", "uninstall", "", "Remove shim and shell profile blocks", "")
+	writeFlag("setup", "uninstall", "", "Remove shim, global hooks, and shell profile blocks", "")
 	writeFlag("setup", "remove", "", "Alias for --uninstall", "")
 	writeFlag("setup", "dry-run", "", "Preview changes", "")
 	writeFlag("setup", "no-color", "", "Disable ANSI colors", "")
@@ -646,7 +648,7 @@ Register-ArgumentCompleter -Native -CommandName @('git-by', 'git') -ScriptBlock 
             }
         }
         'setup' {
-            $candidates = @('--no-path', '--system', '--uninstall', '--remove', '--dry-run', '--no-color', '-h', '--help')
+            $candidates = @('--no-path', '--no-hooks', '--system', '--uninstall', '--remove', '--dry-run', '--no-color', '-h', '--help')
         }
         'completion' {
             if ($wordToComplete.StartsWith('-')) {

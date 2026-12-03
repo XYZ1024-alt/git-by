@@ -28,26 +28,33 @@ func (a *App) RunAsGit(args []string, exePath string, allowSyscallExec bool) (ex
 	}
 	homeDir, _ := a.resolveHomeDir()
 	shimDir := a.resolveShimDir(homeDir)
+	hooksDir := a.resolveHooksDir(homeDir)
 	realGit, resolveErr := shim.ResolveRealGit(lookup, exePath, shimDir, runtime.GOOS)
 
-	execReal := func(passthroughArgs []string) int {
+	execRealWithEnv := func(passthroughArgs []string, childEnv []string) int {
 		if resolveErr != nil || strings.TrimSpace(realGit) == "" {
 			fmt.Fprintf(a.stderr, "git-by: failed to locate real git: %s\n", sanitizeLogError(resolveErr))
 			return 127
 		}
-		code, err := shim.ExecRealGit(realGit, passthroughArgs, envList, a.stdin, a.stdout, a.stderr, allowSyscallExec)
+		code, err := shim.ExecRealGit(realGit, passthroughArgs, childEnv, a.stdin, a.stdout, a.stderr, allowSyscallExec)
 		if err != nil {
 			fmt.Fprintf(a.stderr, "git-by: failed to execute real git: %s\n", sanitizeLogError(err))
 			return 1
 		}
 		return code
 	}
+	execReal := func(passthroughArgs []string) int {
+		return execRealWithEnv(passthroughArgs, envList)
+	}
+	execRealDisabled := func(passthroughArgs []string) int {
+		return execRealWithEnv(passthroughArgs, upsertEnvList(envList, "GIT_BY_DISABLE", "1"))
+	}
 
 	// Top-level fail-open panic guard: passive shim must never break plain git.
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintf(a.stderr, "git-by: warning: internal error in git shim (%T); falling back to real git\n", r)
-			exitCode = execReal(args)
+			exitCode = execRealDisabled(args)
 		}
 	}()
 
@@ -104,6 +111,7 @@ func (a *App) RunAsGit(args []string, exePath string, allowSyscallExec bool) (ex
 			return execReal(args)
 		}
 		repo = discovered
+		repo.ManagedGlobalHooksDir = hooksDir
 		commitArgs = make([]string, 0, len(words)-1+len(inv.SubArgs))
 		commitArgs = append(commitArgs, words[1:]...)
 		commitArgs = append(commitArgs, inv.SubArgs...)
@@ -113,15 +121,15 @@ func (a *App) RunAsGit(args []string, exePath string, allowSyscallExec bool) (ex
 	insp := shim.InspectCommitSubArgs(commitArgs)
 	if insp.IsReadOnlyPreview {
 		if insp.StrippedNoBy {
-			return execReal(rebuildCommitArgs(inv.PrefixArgs, insp.CleanArgs))
+			return execRealDisabled(rebuildCommitArgs(inv.PrefixArgs, insp.CleanArgs))
 		}
 		return execReal(args)
 	}
 	if insp.StrippedNoBy {
-		return execReal(rebuildCommitArgs(inv.PrefixArgs, insp.CleanArgs))
+		return execRealDisabled(rebuildCommitArgs(inv.PrefixArgs, insp.CleanArgs))
 	}
 	if insp.HasReuseMessage {
-		return execReal(args)
+		return execRealDisabled(args)
 	}
 
 	if repo == nil {
@@ -131,75 +139,41 @@ func (a *App) RunAsGit(args []string, exePath string, allowSyscallExec bool) (ex
 			// Let real git report native errors such as "not a git repository".
 			return execReal(args)
 		}
+		repo.ManagedGlobalHooksDir = hooksDir
 	}
 
 	// Check by.enabled (prefix -c override takes precedence over repo config).
 	if rawEnabled, ok := inv.ConfigOverrides["by.enabled"]; ok {
 		if val, valid := parseGitConfigBool(rawEnabled); valid && !val {
-			return execReal(args)
+			return execRealDisabled(args)
 		}
 	} else {
 		enabledVal, enabledSet, err := repo.ConfigBool("by.enabled")
 		if err != nil {
 			fmt.Fprintln(a.stderr, "git-by: warning: invalid by.enabled config; continuing with default (true)")
 		} else if enabledSet && !enabledVal {
-			return execReal(args)
+			return execRealDisabled(args)
 		}
 	}
 
 	// Skip merge conflict resolution commits.
 	if repo.HasMergeHead() {
-		return execReal(args)
+		return execRealDisabled(args)
 	}
 
-	// Resolve session TTL and load worktree by-session.json.
-	ttl, _, ttlErr := resolveSessionTTL(repo, inv.ConfigOverrides)
-	if ttlErr != nil {
-		fmt.Fprintln(a.stderr, "git-by: warning: invalid by.sessionTTL config; using default 12h")
-		ttl = session.DefaultTTL
+	passive, resolveMetaErr := a.resolvePassiveMetadata(repo, inv.ConfigOverrides, lookup)
+	if resolveMetaErr != nil {
+		fmt.Fprintf(a.stderr, "git-by: warning: %s; falling back to real git\n", sanitizeLogError(resolveMetaErr))
+		return execRealDisabled(args)
 	}
-
-	sessionPath, err := repo.SessionPath()
-	if err != nil {
-		fmt.Fprintf(a.stderr, "git-by: warning: failed to resolve session path (%s); falling back to real git\n", sanitizeLogError(err))
-		return execReal(args)
-	}
-
-	rawFileMeta, state, loadErr := session.LoadWithTTL(sessionPath, ttl, a.nowTime())
-	if loadErr != nil {
-		fmt.Fprintln(a.stderr, "git-by: warning: unreadable session file; falling back to real git")
-		return execReal(args)
-	}
-
-	var (
-		fileMeta           provenance.Metadata
-		shouldClearSession bool
-	)
-	if state.Expired {
-		fmt.Fprintln(a.stderr, "git-by: note: ignoring expired staged session (run 'git by clear' or 'git by commit')")
-	} else if state.Exists {
-		fileMeta = sanitizeMetadata(rawFileMeta, sessionFieldLabels, func(field string) {
-			fmt.Fprintf(a.stderr, "git-by: warning: ignoring invalid %s value in staged session\n", field)
-		})
-		shouldClearSession = true
-	}
-
-	// Sanitize GIT_BY_* environment overrides (never echo raw env values).
-	envMeta := sanitizeMetadata(session.FromEnv(lookup), envFieldLabels, func(envName string) {
-		fmt.Fprintf(a.stderr, "git-by: warning: ignoring invalid %s value\n", envName)
-	})
-
-	// Run passive environment & process-tree probe.
-	repoRoot := strings.TrimSpace(repo.TopLevel)
-	if repoRoot == "" {
-		repoRoot = repo.WorkDir
-	}
-	probeRes := a.runProbe(repoRoot)
-
-	// Precedence: GIT_BY_* env > non-expired by-session.json > passive probe.
-	meta := mergeWithProbe(session.Merge(fileMeta, envMeta), probeRes)
+	fileMeta := passive.fileMeta
+	envMeta := passive.envMeta
+	probeRes := passive.probeRes
+	sessionPath := passive.sessionPath
+	shouldClearSession := passive.shouldClearSession
+	meta := passive.meta
 	if meta.IsEmpty() {
-		return execReal(args)
+		return execRealDisabled(args)
 	}
 
 	// Check by.author setting (default true).
@@ -280,7 +254,7 @@ func (a *App) RunAsGit(args []string, exePath string, allowSyscallExec bool) (ex
 
 	trailers := formatTrailerStrings(meta.Trailers())
 	if len(trailers) == 0 && authorName == ident.Name {
-		return execReal(args)
+		return execRealDisabled(args)
 	}
 
 	code, commitErr := repo.Commit(git.CommitRequest{
@@ -303,6 +277,97 @@ func (a *App) RunAsGit(args []string, exePath string, allowSyscallExec bool) (ex
 		}
 	}
 	return code
+}
+
+type passiveResolution struct {
+	meta               provenance.Metadata
+	fileMeta           provenance.Metadata
+	envMeta            provenance.Metadata
+	probeRes           probe.Result
+	sessionPath        string
+	shouldClearSession bool
+}
+
+// resolvePassiveMetadata resolves provenance metadata for passive attribution
+// paths (both the $PATH Git shim and the global commit-msg hook fallback) using
+// identical precedence: GIT_BY_* env > non-expired by-session.json > passive probe.
+func (a *App) resolvePassiveMetadata(repo *git.Repo, configOverrides map[string]string, lookup func(string) (string, bool)) (passiveResolution, error) {
+	ttl, _, ttlErr := resolveSessionTTL(repo, configOverrides)
+	if ttlErr != nil {
+		fmt.Fprintln(a.stderr, "git-by: warning: invalid by.sessionTTL config; using default 12h")
+		ttl = session.DefaultTTL
+	}
+
+	sessionPath, err := repo.SessionPath()
+	if err != nil {
+		return passiveResolution{}, fmt.Errorf("failed to resolve session path (%w)", err)
+	}
+
+	rawFileMeta, state, loadErr := session.LoadWithTTL(sessionPath, ttl, a.nowTime())
+	if loadErr != nil {
+		return passiveResolution{}, fmt.Errorf("unreadable session file")
+	}
+
+	var (
+		fileMeta           provenance.Metadata
+		shouldClearSession bool
+	)
+	if state.Expired {
+		fmt.Fprintln(a.stderr, "git-by: note: ignoring expired staged session (run 'git by clear' or 'git by commit')")
+	} else if state.Exists {
+		fileMeta = sanitizeMetadata(rawFileMeta, sessionFieldLabels, func(field string) {
+			fmt.Fprintf(a.stderr, "git-by: warning: ignoring invalid %s value in staged session\n", field)
+		})
+		shouldClearSession = true
+	}
+
+	// Sanitize GIT_BY_* environment overrides (never echo raw env values).
+	envMeta := sanitizeMetadata(session.FromEnv(lookup), envFieldLabels, func(envName string) {
+		fmt.Fprintf(a.stderr, "git-by: warning: ignoring invalid %s value\n", envName)
+	})
+
+	repoRoot := strings.TrimSpace(repo.TopLevel)
+	if repoRoot == "" {
+		repoRoot = repo.WorkDir
+	}
+	probeRes := a.runProbe(repoRoot)
+
+	meta := mergeWithProbe(session.Merge(fileMeta, envMeta), probeRes)
+	return passiveResolution{
+		meta:               meta,
+		fileMeta:           fileMeta,
+		envMeta:            envMeta,
+		probeRes:           probeRes,
+		sessionPath:        sessionPath,
+		shouldClearSession: shouldClearSession,
+	}, nil
+}
+
+func upsertEnvList(env []string, key, val string) []string {
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq > 0 {
+			entryKey := entry[:eq]
+			match := entryKey == key
+			if runtime.GOOS == "windows" {
+				match = strings.EqualFold(entryKey, key)
+			}
+			if match {
+				if !replaced {
+					out = append(out, key+"="+val)
+					replaced = true
+				}
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, key+"="+val)
+	}
+	return out
 }
 
 type metadataFieldLabels struct {

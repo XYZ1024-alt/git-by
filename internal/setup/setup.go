@@ -32,24 +32,26 @@ const (
 // modification) requires elevated privileges.
 var ErrAccessDenied = errors.New("administrator privileges required")
 
-// Options controls installation, update, or uninstallation of the git-by shim
-// and PATH configuration.
+// Options controls installation, update, or uninstallation of the git-by shim,
+// global Git hooks fallback, and PATH configuration.
 type Options struct {
 	HomeDir    string
 	AppVersion string
 	TargetBin  string
+	RealGit    string
 	LookupEnv  func(string) (string, bool)
 	NoPath     bool
+	NoHooks    bool
 	System     bool
 	Uninstall  bool
 	DryRun     bool
 	GOOS       string
 }
 
-// TargetResult reports the action performed on a single shim, profile, or
-// system PATH entry.
+// TargetResult reports the action performed on a single shim, hooks, profile,
+// or system PATH entry.
 type TargetResult struct {
-	Kind   string `json:"kind"` // "shim", "profile", "system-path"
+	Kind   string `json:"kind"` // "shim", "hooks", "profile", "system-path"
 	Name   string `json:"name"`
 	Path   string `json:"path"`
 	Action Action `json:"action"`
@@ -61,6 +63,7 @@ type Summary struct {
 	GOOS        string         `json:"goos"`
 	ShimDir     string         `json:"shim_dir"`
 	ShimPath    string         `json:"shim_path"`
+	HooksDir    string         `json:"hooks_dir,omitempty"`
 	TargetBin   string         `json:"target_bin,omitempty"`
 	Uninstall   bool           `json:"uninstall"`
 	DryRun      bool           `json:"dry_run"`
@@ -84,6 +87,11 @@ func BaseDir(homeDir string, lookup func(string) (string, bool)) string {
 // ShimDir returns the directory containing the git shim binary.
 func ShimDir(homeDir string, lookup func(string) (string, bool)) string {
 	return filepath.Join(BaseDir(homeDir, lookup), "shims")
+}
+
+// HooksDir returns the directory containing git-by managed global Git hooks.
+func HooksDir(homeDir string, lookup func(string) (string, bool)) string {
+	return filepath.Join(BaseDir(homeDir, lookup), "hooks")
 }
 
 // ShimBinaryName returns the shim executable name for the target OS.
@@ -155,6 +163,7 @@ func Run(opts Options) (Summary, error) {
 
 	baseDir := BaseDir(homeDir, lookup)
 	shimDir := filepath.Join(baseDir, "shims")
+	hooksDir := filepath.Join(baseDir, "hooks")
 	shimPath := filepath.Join(shimDir, ShimBinaryName(goos))
 	versionPath := filepath.Join(baseDir, VersionFileName)
 
@@ -162,6 +171,7 @@ func Run(opts Options) (Summary, error) {
 		GOOS:      goos,
 		ShimDir:   shimDir,
 		ShimPath:  shimPath,
+		HooksDir:  hooksDir,
 		Uninstall: opts.Uninstall,
 		DryRun:    opts.DryRun,
 	}
@@ -172,6 +182,19 @@ func Run(opts Options) (Summary, error) {
 			return summary, err
 		}
 		summary.addResult(res)
+
+		if !opts.NoHooks {
+			hookRes, err := uninstallGlobalHooks(hooksDir, homeDir, shimDir, opts.RealGit, lookup, goos, opts.DryRun)
+			if err != nil {
+				return summary, err
+			}
+			summary.addResult(hookRes)
+		}
+		if !opts.DryRun {
+			removeDirIfEmpty(shimDir)
+			removeDirIfEmpty(hooksDir)
+			removeDirIfEmpty(baseDir)
+		}
 	} else {
 		targetBin := strings.TrimSpace(opts.TargetBin)
 		if targetBin == "" {
@@ -188,6 +211,14 @@ func Run(opts Options) (Summary, error) {
 			return summary, err
 		}
 		summary.addResult(res)
+
+		if !opts.NoHooks {
+			hookRes, err := installGlobalHooks(hooksDir, homeDir, shimDir, targetBin, opts.RealGit, lookup, goos, opts.DryRun)
+			if err != nil {
+				return summary, err
+			}
+			summary.addResult(hookRes)
+		}
 	}
 
 	if !opts.NoPath {

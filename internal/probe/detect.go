@@ -252,7 +252,16 @@ func Detect(opts Options) Result {
 	}
 
 	// Step D: Public static config fallback (64 KiB cap, untrusted input sanitized).
-	if model, src, ok := resolveStaticConfigModel(harnessBase, homeDir, opts.RepoRoot, lookupEnv); ok {
+	var cliSubcommand string
+	if matchedProc != nil && matchedIsCLI {
+		cliSubcommand = extractCLISubcommand(matchedProc.Args, matchedArgIndex)
+	}
+	if model, src, ok := resolveStaticConfigModel(harnessBase, homeDir, opts.RepoRoot, cliSubcommand, lookupEnv); ok {
+		if (harnessBase == "omp" || harnessBase == "pi") && !strings.Contains(res.Harness, "@") {
+			if ver := resolveOmpOrPiVersion(harnessBase, homeDir, lookupEnv); ver != "" {
+				res.Harness = attachHarnessVersion(res.Harness, ver)
+			}
+		}
 		res.Model = model
 		res.ModelSource = src
 		return res
@@ -719,6 +728,49 @@ func extractModelFromArgs(harnessBase string, args []string, startIdx int) (mode
 		return foundModel, foundSource, true
 	}
 	return "", "", false
+}
+
+// extractCLISubcommand returns the first non-flag positional token in args
+// after startIdx (e.g. `omp --cwd /repo commit` -> "commit"), skipping common
+// global flags and their separate option values.
+func extractCLISubcommand(args []string, startIdx int) string {
+	if len(args) <= 1 {
+		return ""
+	}
+	begin := startIdx + 1
+	if begin < 1 {
+		begin = 1
+	}
+	for i := begin; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if arg == "" {
+			continue
+		}
+		if arg == "--" {
+			return ""
+		}
+		if strings.HasPrefix(arg, "-") {
+			if !strings.Contains(arg, "=") && cliGlobalFlagTakesValue(arg) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		return arg
+	}
+	return ""
+}
+
+func cliGlobalFlagTakesValue(flag string) bool {
+	switch flag {
+	case "-C", "--cwd", "--dir", "--chdir",
+		"-m", "--model", "--provider",
+		"--config", "--session", "--session-dir",
+		"--thinking", "--profile", "--mode", "--tools",
+		"--append-system-prompt", "--system-prompt", "--output-format":
+		return true
+	default:
+		return false
+	}
 }
 
 func processBaseNames(p ProcessInfo) []string {

@@ -53,16 +53,17 @@ type Identity struct {
 
 // Repo holds resolved directory paths for a Git repository or linked worktree.
 type Repo struct {
-	WorkDir      string
-	TopLevel     string
-	GitDir       string
-	GitCommonDir string
-	GitBin       string                              // optional path to real git binary; empty defaults to "git"
-	LookupEnv    func(string) (string, bool)         // optional; nil falls back to os.LookupEnv
-	invokeDir    string                              // original cwd passed to DiscoverTarget
-	gitDirArg    string                              // explicit --git-dir resolved by DiscoverTarget
-	workTreeArg  string                              // explicit --work-tree resolved by DiscoverTarget
-	symlinkFn    func(oldname, newname string) error // unexported test seam; nil falls back to os.Symlink
+	WorkDir               string
+	TopLevel              string
+	GitDir                string
+	GitCommonDir          string
+	GitBin                string                              // optional path to real git binary; empty defaults to "git"
+	ManagedGlobalHooksDir string                              // optional git-by managed global hooks dir (~/.git-by/hooks) to unwrap
+	LookupEnv             func(string) (string, bool)         // optional; nil falls back to os.LookupEnv
+	invokeDir             string                              // original cwd passed to DiscoverTarget
+	gitDirArg             string                              // explicit --git-dir resolved by DiscoverTarget
+	workTreeArg           string                              // explicit --work-tree resolved by DiscoverTarget
+	symlinkFn             func(oldname, newname string) error // unexported test seam; nil falls back to os.Symlink
 }
 
 // CommitRequest describes a `git commit` invocation managed by git-by.
@@ -342,8 +343,21 @@ func (r *Repo) HeadAttribution() (provenance.CommitAttribution, Identity, bool) 
 }
 
 // EffectiveHooksDir returns the active hooks directory for this repository/worktree,
-// respecting core.hooksPath (including leading ~/ and relative paths).
+// respecting core.hooksPath (including leading ~/ and relative paths) and unwrapping
+// git-by's managed global hooks directory when ManagedGlobalHooksDir is configured.
 func (r *Repo) EffectiveHooksDir() (string, error) {
+	if r == nil || r.WorkDir == "" {
+		return "", errors.New("git: nil or uninitialized Repo")
+	}
+	return r.UserHooksDir(r.ManagedGlobalHooksDir)
+}
+
+// UserHooksDir returns the user's real hooks directory for this repository/worktree.
+// If core.hooksPath resolves to managedGlobalHooksDir (~/.git-by/hooks), it unwraps
+// to by.previousHooksPath (when configured and distinct) or falls back to
+// <GitCommonDir>/hooks so repo-local hooks and pre-existing global hooks continue
+// executing transparently without recursing into git-by's managed hooks directory.
+func (r *Repo) UserHooksDir(managedGlobalHooksDir string) (string, error) {
 	if r == nil || r.WorkDir == "" {
 		return "", errors.New("git: nil or uninitialized Repo")
 	}
@@ -356,7 +370,54 @@ func (r *Repo) EffectiveHooksDir() (string, error) {
 		return filepath.Join(r.GitCommonDir, "hooks"), nil
 	}
 
-	return r.resolveHooksPath(hooksPath)
+	resolved, err := r.resolveHooksPath(hooksPath)
+	if err != nil {
+		return "", err
+	}
+
+	if managed := strings.TrimSpace(managedGlobalHooksDir); managed != "" {
+		managedResolved, mErr := r.resolveHooksPath(managed)
+		if mErr != nil {
+			managedResolved = filepath.Clean(managed)
+		}
+		if sameHooksPath(resolved, managedResolved) {
+			if prev, prevErr := r.ConfigGet(false, "by.previousHooksPath"); prevErr == nil && strings.TrimSpace(prev) != "" {
+				if prevResolved, pErr := r.resolveHooksPath(prev); pErr == nil && !sameHooksPath(prevResolved, managedResolved) {
+					return prevResolved, nil
+				}
+			}
+			return filepath.Join(r.GitCommonDir, "hooks"), nil
+		}
+	}
+
+	return resolved, nil
+}
+
+func sameHooksPath(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	norm := func(p string) string {
+		cleaned := filepath.Clean(p)
+		if abs, err := filepath.Abs(cleaned); err == nil {
+			cleaned = filepath.Clean(abs)
+		}
+		return filepath.ToSlash(cleaned)
+	}
+	na, nb := norm(a), norm(b)
+	if runtime.GOOS == "windows" {
+		if strings.EqualFold(na, nb) {
+			return true
+		}
+	} else if na == nb {
+		return true
+	}
+	if infoA, errA := os.Stat(a); errA == nil {
+		if infoB, errB := os.Stat(b); errB == nil && os.SameFile(infoA, infoB) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Repo) resolveHooksPath(hooksPath string) (string, error) {
@@ -379,10 +440,18 @@ func (r *Repo) resolveHooksPath(hooksPath string) (string, error) {
 // trailers into msgFile in place using two-pass `git interpret-trailers`.
 // When trailers contains no non-empty entries, it is a no-op.
 func ApplyTrailersToFile(workDir string, msgFile string, trailers []string) error {
-	return applyTrailersToFileWithGitBin("", workDir, msgFile, trailers)
+	return ApplyTrailersToFileWithGitBin("", workDir, msgFile, trailers)
 }
 
-func applyTrailersToFileWithGitBin(gitBin, workDir, msgFile string, trailers []string) error {
+// ApplyTrailersToFileWithGitBin strips stale managed AI trailers and injects
+// ordered trailers into msgFile in place using the specified real git binary.
+func ApplyTrailersToFileWithGitBin(gitBin, workDir, msgFile string, trailers []string) error {
+	return ApplyTrailersToFileWithEnv(gitBin, workDir, msgFile, trailers, nil)
+}
+
+// ApplyTrailersToFileWithEnv behaves like ApplyTrailersToFileWithGitBin while
+// forwarding isolated environment variables from lookup and pinning GIT_BY_DISABLE=1.
+func ApplyTrailersToFileWithEnv(gitBin, workDir, msgFile string, trailers []string, lookup func(string) (string, bool)) error {
 	cleanTrailers := cleanTrailerLines(trailers)
 	if len(cleanTrailers) == 0 {
 		return nil
@@ -398,7 +467,7 @@ func applyTrailersToFileWithGitBin(gitBin, workDir, msgFile string, trailers []s
 
 	// Pass 1: strip all stale managed AI trailer keys while preserving human trailers and comments.
 	stripArgs := append(stripManagedTrailerArgs(), resolvedMsgFile)
-	if err := runInterpretTrailers(gitBin, workDir, stripArgs); err != nil {
+	if err := runInterpretTrailers(gitBin, workDir, stripArgs, lookup); err != nil {
 		return err
 	}
 
@@ -409,7 +478,7 @@ func applyTrailersToFileWithGitBin(gitBin, workDir, msgFile string, trailers []s
 		applyArgs = append(applyArgs, "--trailer", t)
 	}
 	applyArgs = append(applyArgs, resolvedMsgFile)
-	return runInterpretTrailers(gitBin, workDir, applyArgs)
+	return runInterpretTrailers(gitBin, workDir, applyArgs, lookup)
 }
 
 // Commit runs `git commit` with ephemeral hook mirroring, trailer injection via prepare-commit-msg,
@@ -805,6 +874,13 @@ func hasShebang(path string) bool {
 	return hdr[0] == '#' && hdr[1] == '!'
 }
 
+// IsHookRunnable reports whether path (described by info) is a runnable Git
+// hook on goos, supporting executable permissions on Unix as well as Windows
+// extensionless shebang and standard hook scripts (including Husky v9).
+func IsHookRunnable(goos string, path string, info os.FileInfo) bool {
+	return isHookRunnable(goos, path, info)
+}
+
 func isHookRunnable(goos string, path string, info os.FileInfo) bool {
 	if info == nil || info.IsDir() {
 		return false
@@ -870,11 +946,12 @@ func stripManagedTrailerArgs() []string {
 	return args
 }
 
-func runInterpretTrailers(gitBin, workDir string, args []string) error {
+func runInterpretTrailers(gitBin, workDir string, args []string, lookup func(string) (string, bool)) error {
 	cmd := exec.Command(normalizeGitBin(gitBin), args...)
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
+	cmd.Env = gitQueryEnv(lookup)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
@@ -1120,11 +1197,13 @@ var lookupForwardedEnvKeys = []string{
 }
 
 // gitQueryEnv constructs the environment for internal read-only Git plumbing
-// commands (rev-parse, log, config, blame), pinning LC_ALL=C and GIT_TERMINAL_PROMPT=0.
+// commands (rev-parse, log, config, blame, interpret-trailers), pinning
+// LC_ALL=C, GIT_TERMINAL_PROMPT=0, and GIT_BY_DISABLE=1.
 func gitQueryEnv(lookup func(string) (string, bool)) []string {
 	env := append([]string(nil), os.Environ()...)
 	env = upsertEnv(env, "GIT_TERMINAL_PROMPT", "0")
 	env = upsertEnv(env, "LC_ALL", "C")
+	env = upsertEnv(env, "GIT_BY_DISABLE", "1")
 	if lookup == nil {
 		return env
 	}

@@ -18,6 +18,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/XYZ1024-alt/git-by/internal/setup"
+	"github.com/XYZ1024-alt/git-by/internal/shim"
 )
 
 const cmdTimeout = 30 * time.Second
@@ -27,6 +30,8 @@ var (
 	builtBinDir  string
 	repoRoot     string
 	gitDirPath   string
+	realGitPath  string
+	hostShimDir  string
 	ansiRe       = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
 )
 
@@ -38,11 +43,19 @@ func TestMain(m *testing.M) {
 	}
 	repoRoot = root
 
-	gitExe, err := exec.LookPath("git")
+	if h, hErr := os.UserHomeDir(); hErr == nil && h != "" {
+		hostShimDir = filepath.Clean(setup.ShimDir(h, os.LookupEnv))
+	}
+
+	gitExe, err := shim.ResolveRealGit(os.LookupEnv, "", hostShimDir, runtime.GOOS)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "e2e TestMain: git not found on PATH: %v\n", err)
+		gitExe, err = exec.LookPath("git")
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "e2e TestMain: real git not found on PATH: %v\n", err)
 		os.Exit(1)
 	}
+	realGitPath = gitExe
 	gitDirPath = filepath.Dir(gitExe)
 
 	binDir, err := os.MkdirTemp("", "git-by-e2e-bin-*")
@@ -208,13 +221,31 @@ func (e *TestEnv) InstallShim(t *testing.T) (shimDir, shimPath string) {
 	return shimDir, shimPath
 }
 
+func stripHostShimFromPath(raw string) string {
+	if raw == "" || hostShimDir == "" {
+		return raw
+	}
+	var kept []string
+	for _, entry := range filepath.SplitList(raw) {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		clean := filepath.Clean(strings.Trim(entry, `"`))
+		if (runtime.GOOS == "windows" && strings.EqualFold(clean, hostShimDir)) || clean == hostShimDir {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
 // WithShimFirstPATH returns a shallow copy of TestEnv whose PATH prepends
-// shimDir ahead of builtBinDir and the host PATH so invoking `git` goes
-// through the compiled shim binary.
+// shimDir ahead of builtBinDir and the host PATH (with any host ~/.git-by/shims
+// stripped) so invoking `git` goes through the compiled test shim binary.
 func (e *TestEnv) WithShimFirstPATH(shimDir string) *TestEnv {
 	cp := *e
 	parts := []string{shimDir, builtBinDir}
-	if orig := os.Getenv("PATH"); orig != "" {
+	if orig := stripHostShimFromPath(os.Getenv("PATH")); orig != "" {
 		parts = append(parts, orig)
 	}
 	p := strings.Join(parts, string(os.PathListSeparator))
@@ -223,10 +254,10 @@ func (e *TestEnv) WithShimFirstPATH(shimDir string) *TestEnv {
 }
 
 // WithoutGitByOnPATH returns a shallow copy of TestEnv whose PATH excludes builtBinDir
-// and any host directory containing a pre-installed git-by binary.
+// and any host directory containing a pre-installed git-by binary or host shim.
 func (e *TestEnv) WithoutGitByOnPATH() *TestEnv {
 	cp := *e
-	origPath := os.Getenv("PATH")
+	origPath := stripHostShimFromPath(os.Getenv("PATH"))
 	var kept []string
 	for _, entry := range filepath.SplitList(origPath) {
 		if entry == "" {
@@ -326,7 +357,7 @@ func (e *TestEnv) buildEnv(extraEnv map[string]string) []string {
 	if e.pathOverride != nil {
 		envMap["PATH"] = *e.pathOverride
 	} else {
-		origPath := os.Getenv("PATH")
+		origPath := stripHostShimFromPath(os.Getenv("PATH"))
 		if origPath != "" {
 			envMap["PATH"] = builtBinDir + string(os.PathListSeparator) + origPath
 		} else {

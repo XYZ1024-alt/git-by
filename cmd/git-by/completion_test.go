@@ -89,7 +89,7 @@ func TestCompletionAllShellsAndSyntax(t *testing.T) {
 				}
 			}
 			expectedFlags := []string{
-				"no-path", "system", "uninstall", "remove", "dry-run",
+				"no-path", "no-hooks", "system", "uninstall", "remove", "dry-run",
 				"until", "path", "author", "trend", "trends",
 				"repo", "repos", "normalize", "format", "badge-style", "shields",
 			}

@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/XYZ1024-alt/git-by/internal/shim"
 )
 
 func makeLookup(env map[string]string) func(string) (string, bool) {
@@ -101,6 +103,7 @@ func TestRun_DarwinLifecycleAndProfiles(t *testing.T) {
 		AppVersion: "1.2.3",
 		TargetBin:  targetBin,
 		LookupEnv:  makeLookup(map[string]string{}),
+		NoHooks:    true,
 		GOOS:       "darwin",
 	}
 
@@ -202,6 +205,7 @@ func TestRun_LinuxProfilesAndEnvironmentD(t *testing.T) {
 		AppVersion: "2.0.0",
 		TargetBin:  targetBin,
 		LookupEnv:  makeLookup(map[string]string{"SHELL": "/bin/bash"}),
+		NoHooks:    true,
 		GOOS:       "linux",
 	}
 	sum, err := Run(opts)
@@ -261,6 +265,7 @@ func TestRun_WindowsProfilesAndFlags(t *testing.T) {
 		AppVersion: "3.0.0",
 		TargetBin:  targetBin,
 		LookupEnv:  makeLookup(map[string]string{}),
+		NoHooks:    true,
 		GOOS:       "windows",
 	}
 
@@ -302,7 +307,7 @@ func TestRun_WindowsProfilesAndFlags(t *testing.T) {
 		t.Fatalf("expected error using --system on linux")
 	}
 
-	// Test NoPath installs only shim.
+	// Test NoPath + NoHooks installs only shim.
 	home2 := filepath.Join(tmp, "home2")
 	noPathSum, err := Run(Options{
 		HomeDir:    home2,
@@ -310,6 +315,7 @@ func TestRun_WindowsProfilesAndFlags(t *testing.T) {
 		TargetBin:  targetBin,
 		LookupEnv:  makeLookup(map[string]string{}),
 		NoPath:     true,
+		NoHooks:    true,
 		GOOS:       "windows",
 	})
 	if err != nil {
@@ -666,12 +672,13 @@ func TestDiagnose(t *testing.T) {
 	writeFakeExecutable(t, gitByBin, "git-by-v1")
 	writeFakeExecutable(t, realGitBin, "real-git")
 
-	// Install shim and profiles for windows.
+	// Install shim and profiles for windows (skip hooks since realGitBin is a fake stub).
 	if _, err := Run(Options{
 		HomeDir:    home,
 		AppVersion: "1.5.0",
 		TargetBin:  gitByBin,
 		LookupEnv:  makeLookup(map[string]string{}),
+		NoHooks:    true,
 		GOOS:       "windows",
 	}); err != nil {
 		t.Fatalf("Run install failed: %v", err)
@@ -741,4 +748,270 @@ func TestDiagnose(t *testing.T) {
 			t.Fatalf("expected VersionMatch=false for app 2.0.0 vs installed 1.5.0")
 		}
 	})
+}
+
+func TestRun_GlobalHooksLifecyclePreviousPreservationAndDiagnose(t *testing.T) {
+	hostHome, _ := os.UserHomeDir()
+	realGit, err := shim.ResolveRealGit(os.LookupEnv, "", ShimDir(hostHome, os.LookupEnv), runtime.GOOS)
+	if err != nil {
+		t.Skipf("real git not found on PATH: %v", err)
+	}
+
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	globalCfg := filepath.Join(tmp, "isolated.gitconfig")
+	if err := os.WriteFile(globalCfg, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevHooks := filepath.Join(tmp, "user-existing-hooks")
+	if err := os.MkdirAll(prevHooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	gitByDir := filepath.Join(tmp, "bin")
+	binName := "git-by"
+	if runtime.GOOS == "windows" {
+		binName = "git-by.exe"
+	}
+	targetBin := filepath.Join(gitByDir, binName)
+	writeFakeExecutable(t, targetBin, "fake-git-by-v1.0.2")
+
+	envMap := map[string]string{
+		"HOME":                home,
+		"USERPROFILE":         home,
+		"XDG_CONFIG_HOME":     filepath.Join(home, ".config"),
+		"GIT_CONFIG_GLOBAL":   globalCfg,
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"PATH":                strings.Join([]string{gitByDir, filepath.Dir(realGit)}, string(os.PathListSeparator)),
+	}
+	lookup := makeLookup(envMap)
+	gitEnv := buildSetupGitEnv(home, lookup)
+
+	// Pre-configure an existing global core.hooksPath before running setup.
+	if err := gitConfigGlobalSet(realGit, gitEnv, "core.hooksPath", filepath.ToSlash(prevHooks)); err != nil {
+		t.Fatalf("seed core.hooksPath: %v", err)
+	}
+
+	// 1. Dry-run must neither create ~/.git-by/hooks nor alter isolated global gitconfig.
+	drySum, err := Run(Options{
+		HomeDir:    home,
+		AppVersion: "1.0.2",
+		TargetBin:  targetBin,
+		RealGit:    realGit,
+		LookupEnv:  lookup,
+		NoPath:     true,
+		DryRun:     true,
+	})
+	if err != nil {
+		t.Fatalf("DryRun failed: %v", err)
+	}
+	hooksDir := HooksDir(home, lookup)
+	if drySum.HooksDir != hooksDir {
+		t.Fatalf("Summary.HooksDir = %q, want %q", drySum.HooksDir, hooksDir)
+	}
+	if _, statErr := os.Stat(hooksDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("DryRun unexpectedly created hooksDir %s (err=%v)", hooksDir, statErr)
+	}
+	if cur, _, _ := gitConfigGlobalGet(realGit, gitEnv, "core.hooksPath"); cur != filepath.ToSlash(prevHooks) {
+		t.Fatalf("DryRun modified core.hooksPath to %q", cur)
+	}
+
+	// 2. Real install deploys all 13 LF-only scripts, preserves previous core.hooksPath, and activates hooksDir.
+	sum, err := Run(Options{
+		HomeDir:    home,
+		AppVersion: "1.0.2",
+		TargetBin:  targetBin,
+		RealGit:    realGit,
+		LookupEnv:  lookup,
+		NoPath:     true,
+	})
+	if err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+	if sum.ActiveCount != 2 { // shim + global-hooks
+		t.Fatalf("ActiveCount = %d, want 2; results=%+v", sum.ActiveCount, sum.Results)
+	}
+
+	for _, hookName := range ManagedClientHooks() {
+		p := filepath.Join(hooksDir, hookName)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("expected hook %s: %v", hookName, err)
+		}
+		text := string(raw)
+		if strings.Contains(text, "\r\n") {
+			t.Fatalf("hook %s must use LF-only line endings", hookName)
+		}
+		if !strings.HasPrefix(text, "#!/bin/sh\n"+ManagedHookMarker+"\n") {
+			t.Fatalf("hook %s missing shebang/marker:\n%s", hookName, text)
+		}
+		if !strings.Contains(text, `hook `+hookName+` "$@"`) {
+			t.Fatalf("hook %s missing delegation to git-by hook:\n%s", hookName, text)
+		}
+	}
+
+	// Verify git config values.
+	gotHooksPath, _, err := gitConfigGlobalGet(realGit, gitEnv, "core.hooksPath")
+	if err != nil || gotHooksPath != filepath.ToSlash(hooksDir) {
+		t.Fatalf("core.hooksPath = (%q, %v), want %q", gotHooksPath, err, filepath.ToSlash(hooksDir))
+	}
+	gotPrev, _, err := gitConfigGlobalGet(realGit, gitEnv, "by.previousHooksPath")
+	if err != nil || gotPrev != filepath.ToSlash(prevHooks) {
+		t.Fatalf("by.previousHooksPath = (%q, %v), want %q", gotPrev, err, filepath.ToSlash(prevHooks))
+	}
+
+	// Plant a user-authored non-managed file inside hooksDir to verify uninstall preserves it.
+	userNote := filepath.Join(hooksDir, "custom-note.txt")
+	if err := os.WriteFile(userNote, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Diagnose reports healthy global hooks + previousHooksPath.
+	shimDir := ShimDir(home, lookup)
+	diagEnv := make(map[string]string, len(envMap))
+	for k, v := range envMap {
+		diagEnv[k] = v
+	}
+	diagEnv["PATH"] = strings.Join([]string{shimDir, gitByDir, filepath.Dir(realGit)}, string(os.PathListSeparator))
+	diag := Diagnose(DiagnoseOptions{
+		HomeDir:    home,
+		AppVersion: "1.0.2",
+		LookupEnv:  makeLookup(diagEnv),
+		SelfExe:    targetBin,
+	})
+	if !diag.CommitMsgHookExists || !diag.GlobalHooksActive {
+		t.Fatalf("expected healthy global hooks diagnosis, got %+v", diag)
+	}
+	if diag.PreviousHooksPath != filepath.ToSlash(prevHooks) {
+		t.Fatalf("PreviousHooksPath = %q, want %q", diag.PreviousHooksPath, filepath.ToSlash(prevHooks))
+	}
+
+	// 4. Second setup run is idempotent (ActiveCount == 0).
+	sum2, err := Run(Options{
+		HomeDir:    home,
+		AppVersion: "1.0.2",
+		TargetBin:  targetBin,
+		RealGit:    realGit,
+		LookupEnv:  lookup,
+		NoPath:     true,
+	})
+	if err != nil {
+		t.Fatalf("second setup failed: %v", err)
+	}
+	if sum2.ActiveCount != 0 {
+		t.Fatalf("expected idempotent ActiveCount=0, got %d; results=%+v", sum2.ActiveCount, sum2.Results)
+	}
+
+	// 5. Uninstall removes managed scripts, preserves non-managed file, restores previous core.hooksPath, unsets by.previousHooksPath.
+	unSum, err := Run(Options{
+		HomeDir:    home,
+		AppVersion: "1.0.2",
+		RealGit:    realGit,
+		LookupEnv:  lookup,
+		NoPath:     true,
+		Uninstall:  true,
+	})
+	if err != nil {
+		t.Fatalf("uninstall failed: %v", err)
+	}
+	if unSum.ActiveCount != 2 {
+		t.Fatalf("uninstall ActiveCount = %d, want 2; results=%+v", unSum.ActiveCount, unSum.Results)
+	}
+	if _, statErr := os.Stat(filepath.Join(hooksDir, "commit-msg")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected managed commit-msg deleted on uninstall")
+	}
+	if _, statErr := os.Stat(userNote); statErr != nil {
+		t.Fatalf("uninstall deleted non-managed user file %s: %v", userNote, statErr)
+	}
+	restoredPath, _, _ := gitConfigGlobalGet(realGit, gitEnv, "core.hooksPath")
+	if restoredPath != filepath.ToSlash(prevHooks) {
+		t.Fatalf("core.hooksPath after uninstall = %q, want restored %q", restoredPath, filepath.ToSlash(prevHooks))
+	}
+	if _, prevStillSet, _ := gitConfigGlobalGet(realGit, gitEnv, "by.previousHooksPath"); prevStillSet {
+		t.Fatalf("expected by.previousHooksPath unset after restore")
+	}
+}
+
+func TestGlobalHookScripts_ShellFastPathAndMissingBinaryFailOpen(t *testing.T) {
+	bashPath := findPOSIXShellForTest()
+	if bashPath == "" {
+		t.Skip("POSIX shell not available")
+	}
+
+	tmp := t.TempDir()
+	// Poison stub binary that writes a marker and exits 99 whenever invoked.
+	invokedMarker := filepath.Join(tmp, "bin-invoked.txt")
+	poisonBin := filepath.Join(tmp, "fake-git-by.sh")
+	writeFakeExecutable(t, poisonBin, "#!/bin/sh\necho \"$@\" > '"+strings.ReplaceAll(filepath.ToSlash(invokedMarker), `\`, "/")+"'\nexit 99\n")
+
+	preCommitScript := renderGlobalHookScript("pre-commit", poisonBin, runtime.GOOS, false)
+	preCommitPath := filepath.Join(tmp, "hooks", "pre-commit")
+	if err := os.MkdirAll(filepath.Dir(preCommitPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGlobalHookScript(preCommitPath, preCommitScript); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Repo WITHOUT local .git/hooks/pre-commit exits 0 in pure shell without invoking GIT_BY_BIN!
+	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bashPath, strings.ReplaceAll(filepath.ToSlash(preCommitPath), `\`, "/"))
+	cmd.Dir = repoDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fast-path pre-commit without local hook failed: %v\n%s", err, string(out))
+	}
+	if _, err := os.Stat(invokedMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fast-path unexpectedly spawned GIT_BY_BIN when no local hook existed")
+	}
+
+	// 2. Repo WITH local .git/hooks/pre-commit delegates to GIT_BY_BIN.
+	writeFakeExecutable(t, filepath.Join(repoDir, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n")
+	cmd2 := exec.Command(bashPath, strings.ReplaceAll(filepath.ToSlash(preCommitPath), `\`, "/"))
+	cmd2.Dir = repoDir
+	err2 := cmd2.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err2, &exitErr) || exitErr.ExitCode() != 99 {
+		t.Fatalf("expected delegation to poisonBin (exit 99) when local hook exists, got err=%v", err2)
+	}
+
+	// 3. Linked worktree with commondir pointing to repoDir/.git also detects commondir/hooks/pre-commit!
+	wtDir := filepath.Join(tmp, "wt")
+	wtGitDir := filepath.Join(repoDir, ".git", "worktrees", "wt")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+filepath.ToSlash(wtGitDir)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmdWT := exec.Command(bashPath, strings.ReplaceAll(filepath.ToSlash(preCommitPath), `\`, "/"))
+	cmdWT.Dir = wtDir
+	errWT := cmdWT.Run()
+	if !errors.As(errWT, &exitErr) || exitErr.ExitCode() != 99 {
+		t.Fatalf("expected worktree commondir delegation (exit 99), got err=%v", errWT)
+	}
+
+	// 4. Missing GIT_BY_BIN fails open (exit 0) for commit-msg so deleting git-by never breaks Git.
+	missingBin := filepath.Join(tmp, "deleted-git-by.exe")
+	commitMsgScript := renderGlobalHookScript("commit-msg", missingBin, runtime.GOOS, false)
+	commitMsgPath := filepath.Join(tmp, "hooks", "commit-msg")
+	if err := writeGlobalHookScript(commitMsgPath, commitMsgScript); err != nil {
+		t.Fatal(err)
+	}
+	cmdMissing := exec.Command(bashPath, strings.ReplaceAll(filepath.ToSlash(commitMsgPath), `\`, "/"), "COMMIT_EDITMSG")
+	cmdMissing.Dir = repoDir
+	if out, err := cmdMissing.CombinedOutput(); err != nil {
+		t.Fatalf("commit-msg with missing GIT_BY_BIN must fail open (exit 0), got %v\n%s", err, string(out))
+	}
 }

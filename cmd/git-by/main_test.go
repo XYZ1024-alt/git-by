@@ -123,9 +123,31 @@ func newTestRepo(t *testing.T) *testEnv {
 	return env
 }
 
+func stripHostShimDirFromPath(rawPath string) string {
+	hostHome, _ := os.UserHomeDir()
+	hostShimDir := ""
+	if hostHome != "" {
+		hostShimDir = filepath.Clean(filepath.Join(hostHome, ".git-by", "shims"))
+	}
+	var kept []string
+	for _, entry := range filepath.SplitList(rawPath) {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		clean := filepath.Clean(strings.Trim(entry, `"`))
+		if hostShimDir != "" {
+			if (runtime.GOOS == "windows" && strings.EqualFold(clean, hostShimDir)) || clean == hostShimDir {
+				continue
+			}
+		}
+		kept = append(kept, entry)
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
 func (e *testEnv) applyProcessEnv(extra map[string]string) func(string) (string, bool) {
 	e.t.Helper()
-	origPath := os.Getenv("PATH")
+	origPath := stripHostShimDirFromPath(os.Getenv("PATH"))
 	newPath := e.binDir + string(os.PathListSeparator) + origPath
 
 	targetHome := e.homeDir
@@ -172,7 +194,15 @@ func (e *testEnv) applyProcessEnv(extra map[string]string) func(string) (string,
 		"OPENCODE",
 		"OPENCODE_SESSION_ID",
 		"OPENCODE_MODEL",
+		"OMP_MODEL",
+		"OMP_PROVIDER",
+		"OMP_CODING_AGENT_DIR",
+		"PI_SESSION_FILE",
+		"PI_SESSION_ID",
+		"PI_CODING_AGENT",
 		"PI_MODEL",
+		"PI_PROVIDER",
+		"PI_CODING_AGENT_DIR",
 		"AIDER_MODEL",
 		"CURSOR_TRACE_ID",
 		"CURSOR_AGENT",
@@ -581,7 +611,7 @@ func TestRemovedLegacySubcommandsReturnError(t *testing.T) {
 	env := newTestRepo(t)
 	repo := env.repoDir
 
-	for _, removed := range []string{"hook", "harness-hook", "init-skill", "prompt"} {
+	for _, removed := range []string{"harness-hook", "init-skill", "prompt"} {
 		code, _, errOut := env.runApp(repo, nil, removed)
 		if code == 0 || !strings.Contains(errOut, "unknown command") {
 			t.Fatalf("removed subcommand %q expected unknown command error, got code=%d stderr=%q", removed, code, errOut)
@@ -592,10 +622,18 @@ func TestRemovedLegacySubcommandsReturnError(t *testing.T) {
 		}
 	}
 
+	// Internal plumbing `hook` command requires a hook name and remains hidden from root help.
+	if code, _, errOut := env.runApp(repo, nil, "hook"); code == 0 || !strings.Contains(errOut, "usage") {
+		t.Fatalf("expected bare 'hook' to fail with usage, got code=%d stderr=%q", code, errOut)
+	}
+	if helpCode, _, helpErr := env.runApp(repo, nil, "help", "hook"); helpCode == 0 || !strings.Contains(helpErr, "unknown help topic") {
+		t.Fatalf("expected 'help hook' to remain hidden, got code=%d stderr=%q", helpCode, helpErr)
+	}
+
 	rootHelp := env.mustRunApp(repo, nil, "help")
 	for _, removed := range []string{"harness-hook", "init-skill", "git by hook"} {
 		if strings.Contains(rootHelp, removed) {
-			t.Fatalf("root help still mentions removed feature %q:\n%s", removed, rootHelp)
+			t.Fatalf("root help still mentions removed/hidden feature %q:\n%s", removed, rootHelp)
 		}
 	}
 }
@@ -744,7 +782,7 @@ func TestSetupShimInstallDryRunIdempotencyAndUninstall(t *testing.T) {
 
 	// 6) Validation errors and help text.
 	helpSetup := env.mustRunApp(repo, nil, "help", "setup")
-	for _, flag := range []string{"--no-path", "--system", "--uninstall", "--remove", "--dry-run", "--no-color"} {
+	for _, flag := range []string{"--no-path", "--no-hooks", "--system", "--uninstall", "--remove", "--dry-run", "--no-color"} {
 		if !strings.Contains(helpSetup, flag) {
 			t.Fatalf("help setup missing %q:\n%s", flag, helpSetup)
 		}

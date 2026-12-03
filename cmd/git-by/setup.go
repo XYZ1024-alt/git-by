@@ -11,6 +11,7 @@ import (
 func (a *App) cmdSetup(args []string) int {
 	var (
 		noPath    bool
+		noHooks   bool
 		system    bool
 		uninstall bool
 		dryRun    bool
@@ -24,6 +25,8 @@ func (a *App) cmdSetup(args []string) int {
 			return 0
 		case "--no-path":
 			noPath = true
+		case "--no-hooks":
+			noHooks = true
 		case "--system":
 			system = true
 		case "--uninstall", "--remove":
@@ -49,6 +52,7 @@ func (a *App) cmdSetup(args []string) int {
 		AppVersion: version,
 		LookupEnv:  a.envLookup(),
 		NoPath:     noPath,
+		NoHooks:    noHooks,
 		System:     system,
 		Uninstall:  uninstall,
 		DryRun:     dryRun,
@@ -62,17 +66,17 @@ func (a *App) cmdSetup(args []string) int {
 		return 1
 	}
 
-	a.renderSetupSummary(summary, noPath, a.useColor(noColor))
+	a.renderSetupSummary(summary, noPath, noHooks, a.useColor(noColor))
 	return 0
 }
 
-func (a *App) renderSetupSummary(summary setup.Summary, noPath bool, useColor bool) {
+func (a *App) renderSetupSummary(summary setup.Summary, noPath bool, noHooks bool, useColor bool) {
 	p := ansiPalette{enabled: useColor}
 	border := p.dim("──────────────────────────────────────────────────────────────────")
 
-	title := "git-by PATH Shim Setup"
+	title := "git-by PATH Shim & Global Hooks Setup"
 	if summary.Uninstall {
-		title = "git-by PATH Shim Uninstall"
+		title = "git-by PATH Shim & Global Hooks Uninstall"
 	}
 	if summary.DryRun {
 		title += " (dry-run)"
@@ -81,6 +85,9 @@ func (a *App) renderSetupSummary(summary setup.Summary, noPath bool, useColor bo
 	fmt.Fprintf(a.stdout, "%s %s\n", p.boldCyan("╭─"), p.boldCyan(title))
 	fmt.Fprintf(a.stdout, "%s\n", border)
 	fmt.Fprintf(a.stdout, "  %-12s %s\n", p.dim("Shim"), summary.ShimPath)
+	if summary.HooksDir != "" && !noHooks {
+		fmt.Fprintf(a.stdout, "  %-12s %s\n", p.dim("Hooks"), summary.HooksDir)
+	}
 	if summary.TargetBin != "" {
 		fmt.Fprintf(a.stdout, "  %-12s %s\n", p.dim("Target"), summary.TargetBin)
 	}
@@ -127,16 +134,18 @@ func (a *App) renderSetupSummary(summary setup.Summary, noPath bool, useColor bo
 
 func (a *App) printSetupHelp(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  git by setup [--no-path] [--system] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
+  git by setup [--no-path] [--no-hooks] [--system] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
 
-Installs, updates, or removes the ~/.git-by/shims/git PATH wrapper and configures
-your shell profiles so plain 'git commit' automatically attributes AI sessions
-with zero repository hooks or agent prompt files.
+Installs, updates, or removes the ~/.git-by/shims/git PATH wrapper, the
+~/.git-by/hooks global Git hooks fallback (preserving per-repo and pre-existing
+global hooks for in-process gitoxide/libgit2 clients), and managed shell profile
+PATH blocks with zero agent prompt or config intrusion.
 
 Flags:
-  --no-path            Install or remove only the shim binary without editing shell profiles
+  --no-path            Skip editing shell profiles (and Windows PATH)
+  --no-hooks           Skip installing/configuring global ~/.git-by/hooks and core.hooksPath
   --system             Windows only: also prepend/remove the shim dir in Machine PATH (requires Administrator)
-  --uninstall          Remove the shim binary and managed shell profile PATH blocks
+  --uninstall          Remove the shim binary, managed global hooks, and shell profile PATH blocks
   --remove             Alias for --uninstall
   --dry-run            Preview planned changes without writing to disk
   --no-color           Disable ANSI colors in output

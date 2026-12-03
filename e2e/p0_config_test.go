@@ -343,7 +343,7 @@ func TestP0_YAMLHygieneAndReadmeAlignment(t *testing.T) {
 func TestF5_RemovedLegacyCommandsRejected(t *testing.T) {
 	env := NewTestEnv(t)
 
-	for _, removed := range []string{"prompt", "init-skill", "hook", "harness-hook"} {
+	for _, removed := range []string{"prompt", "init-skill", "harness-hook"} {
 		res := env.RunGitBy(env.WorkRoot, nil, "", removed)
 		res.RequireFailure(t, "git by "+removed)
 		if !strings.Contains(strings.ToLower(res.Stderr), "unknown command") {

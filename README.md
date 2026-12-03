@@ -24,7 +24,7 @@
 
 ## Overview
 
-`git-by` is a zero-dependency, pure-Go (`CGO_ENABLED=0`) **`$PATH` Git wrapper (shim) + passive process/session probe + native `git by` CLI**. It records AI provenance **before** Git computes the commit hash and cryptographic signature — while agents and developers keep running plain `git commit`.
+`git-by` is a zero-dependency, pure-Go (`CGO_ENABLED=0`) **dual-layer provenance engine (`$PATH` Git shim + global `~/.git-by/hooks` fallback) + passive process/session probe + native `git by` CLI**. It records AI provenance **before** Git computes the commit hash and cryptographic signature — while agents and developers keep running plain `git commit` (or in-process `gitoxide`/`libgit2` commits such as Oh My Pi `d.commit()` / `omp commit`).
 
 ```text
 $ git log -1 --format=fuller
@@ -104,7 +104,9 @@ Run `git by setup` once after installing:
 git by setup
 ```
 
-`git by setup` deploys `~/.git-by/shims/git` (`%USERPROFILE%\.git-by\shims\git.exe` on Windows, overridable via `GIT_BY_HOME`) and idempotently prepends it to `$PATH` using a managed `# >>> git-by initialize >>>` block:
+`git by setup` deploys the dual-layer wrapper:
+1. **`~/.git-by/shims/git`** (`%USERPROFILE%\.git-by\shims\git.exe` on Windows, overridable via `GIT_BY_HOME`), idempotently prepended to `$PATH` via a managed `# >>> git-by initialize >>>` block.
+2. **`~/.git-by/hooks/`** with global `core.hooksPath`, providing a transparent `commit-msg` fallback for in-process `gitoxide`/`libgit2` clients (such as Oh My Pi `d.commit()` and `omp commit`) that bypass `$PATH`. Any pre-existing global `core.hooksPath` is preserved in `by.previousHooksPath` and chained alongside per-repo `.git/hooks/*` (and cleanly restored on `git by setup --uninstall`). Pass `--no-hooks` to skip global hooks.
 
 | Platform | Default `git by setup` Targets (No Admin Needed) | Notes |
 | :--- | :--- | :--- |
@@ -162,8 +164,9 @@ When `shims/git` intercepts `git commit` (or a non-`!` Git alias expanding to `c
    - `claude-code` (`CLAUDE_CODE_SESSION_ID`): `~/.claude/projects/*/<uuid>.jsonl` (latest `assistant` `message.model`).
    - `codex` (`CODEX_THREAD_ID`): `$CODEX_HOME/sessions/*/*/*/rollout-*-<uuid>.jsonl` (latest `turn_context.payload.model`).
    - `opencode` (`OPENCODE_SESSION_ID`): pure-JSON session metadata (silently skips SQLite `opencode.db` to stay zero-dependency).
+   - `omp` / `pi` (`PI_SESSION_FILE` / `PI_SESSION_ID`): reverse-scans the exact session `.jsonl` for the active model and `runtime.version`.
    - **Strict multi-session isolation:** when no unique session ID is available, `git-by` **never** guesses by scanning directories by `mtime`, eliminating cross-tab contamination.
-7. **Sanitized public static config fallback** — bounded to `64 KiB` (repo-local before user-global: `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude/settings.json`, `$CODEX_HOME/config.toml` / `~/.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, `.aider.conf.yml`). Every untrusted value must pass the strict token allowlist (`[A-Za-z0-9._:+/@-]`, max `128` bytes, rejecting whitespace, `\r`/`\n`, `<>`, and control characters) or it is dropped to prevent Author/Trailer injection from untrusted cloned repos.
+7. **Sanitized public static config fallback** — bounded to `64 KiB` (repo-local before user-global: `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude/settings.json`, `$CODEX_HOME/config.toml` / `~/.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, `~/.omp/agent/config.yml` — prioritizing `modelRoles.commit` → `smol` → `default` for `omp commit`, `~/.pi/agent/config.yml` / `settings.json`, `.aider.conf.yml`). Every untrusted value must pass the strict token allowlist (`[A-Za-z0-9._:+/@-]`, max `128` bytes, rejecting whitespace, `\r`/`\n`, `<>`, and control characters) or it is dropped to prevent Author/Trailer injection from untrusted cloned repos.
 8. **Harness-only fallback** — when an agent/IDE (such as Antigravity, Cursor, or Windsurf) exposes no dynamic model ID, `git-by` emits `Author: <Name> by <harness>`, `Assisted-by: <harness>`, and `X-Agent-Harness: <harness>` without fabricating `X-Agent-Implementer`.
 
 ### Innermost-Agent-Wins & Commit Safety Guards
@@ -369,9 +372,10 @@ flowchart TD
 <br />
 
 **`git by setup`**
-- `--no-path` — Install or update `~/.git-by/shims/git` only, without editing shell profiles or Windows registry
+- `--no-path` — Skip editing shell profiles or Windows registry
+- `--no-hooks` — Skip installing `~/.git-by/hooks` and configuring global `core.hooksPath`
 - `--system` — Windows only (run from an elevated Administrator terminal): prepend/remove `%USERPROFILE%\.git-by\shims` in system `Machine PATH` and broadcast `WM_SETTINGCHANGE`
-- `--uninstall` (alias `--remove`) — Remove the shim binary and strip managed `# >>> git-by initialize >>>` blocks cleanly
+- `--uninstall` (alias `--remove`) — Remove the shim binary, managed global hooks (restoring `by.previousHooksPath`), and managed `# >>> git-by initialize >>>` blocks cleanly
 - `--dry-run` — Preview planned changes without writing to disk or registry
 - `--no-color` — Disable ANSI color output
 
@@ -433,7 +437,7 @@ To keep expectations transparent and honest, the following boundaries are inhere
 1. **Git Invocations That Bypass the `$PATH` Shim**
    - **Git internal `--exec-path` subprocesses:** When Git runs, it prepends its own `--exec-path` (e.g., `/usr/libexec/git-core`) to child `$PATH`. As a result, commits created internally by `git rebase --continue`, `git cherry-pick`, `git revert`, Git hooks calling `git`, shell aliases prefixed with `!`, and external helpers such as `git-flow` do not re-enter the `$PATH` shim.
    - **Non-`commit` commands:** Automated commits produced by `git merge`, `git am`, or `git pull` do not invoke the `commit` subcommand gate.
-   - **Clients bypassing `$PATH`:** Tools embedding `libgit2` / `go-git` (e.g., GitHub Desktop), editors configured with a hardcoded `git.path` pointing directly to `/usr/bin/git`, and Windows child processes spawned with `pwsh -NoProfile` or direct `CreateProcess("git")` without `git by setup --system`.
+   - **Clients bypassing `$PATH`:** In-process `gitoxide` / `libgit2` clients that honor global `core.hooksPath` (such as Oh My Pi `d.commit()` and `omp commit`) are covered by the global `~/.git-by/hooks/commit-msg` fallback (injecting canonical AI trailers while leaving the Git `Author` name untouched). Tools that bypass both `$PATH` and Git hooks entirely, or repos overriding `core.hooksPath` locally without invoking the shim, remain outside automatic capture.
 2. **Separate Setup Across Execution Environments**
    - WSL2 distributions, Remote-SSH hosts, Dev Containers, and Docker containers each maintain isolated `$PATH` and PID namespaces. Run `git by setup` inside each environment you commit from, and restart running IDE / agent processes after initial setup.
 3. **Subagent Granularity & AI-Native IDE Full-Tree Coverage**

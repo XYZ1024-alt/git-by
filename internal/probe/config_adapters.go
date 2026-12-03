@@ -19,7 +19,7 @@ type configCandidate struct {
 // resolveStaticConfigModel reads public static config files for the active
 // harness (repo-local before user-global), enforcing a 64 KiB cap and strict
 // untrusted-input sanitization.
-func resolveStaticConfigModel(harnessBase, homeDir, repoRoot string, lookupEnv func(string) (string, bool)) (model, source string, ok bool) {
+func resolveStaticConfigModel(harnessBase, homeDir, repoRoot, cliSubcommand string, lookupEnv func(string) (string, bool)) (model, source string, ok bool) {
 	switch harnessBase {
 	case "claude-code":
 		return resolveClaudeConfig(homeDir, repoRoot)
@@ -30,9 +30,9 @@ func resolveStaticConfigModel(harnessBase, homeDir, repoRoot string, lookupEnv f
 	case "opencode":
 		return resolveOpenCodeConfig(homeDir, repoRoot, lookupEnv)
 	case "omp":
-		return resolveOmpConfig(homeDir, lookupEnv)
+		return resolveOmpConfig(homeDir, cliSubcommand, lookupEnv)
 	case "pi":
-		return resolvePiConfig(homeDir, lookupEnv)
+		return resolvePiConfig(homeDir, cliSubcommand, lookupEnv)
 	case "aider":
 		return resolveAiderConfig(homeDir, repoRoot)
 	default:
@@ -191,7 +191,27 @@ func resolveOpenCodeConfig(homeDir, repoRoot string, lookupEnv func(string) (str
 	return "", "", false
 }
 
-func resolveOmpConfig(homeDir string, lookupEnv func(string) (string, bool)) (string, string, bool) {
+func ompConfigRoleKeys(cliSubcommand string) []string {
+	if strings.EqualFold(strings.TrimSpace(cliSubcommand), "commit") {
+		return []string{"commit", "smol", "default"}
+	}
+	return []string{"default"}
+}
+
+func resolveOmpOrPiYAMLModel(harnessBase, content, cliSubcommand string) (string, bool) {
+	for _, roleKey := range ompConfigRoleKeys(cliSubcommand) {
+		rawModel, found := parseNestedYAMLKey(content, "modelRoles", roleKey)
+		if !found {
+			continue
+		}
+		if model, valid := sanitizeHarnessModel(harnessBase, rawModel); valid {
+			return model, true
+		}
+	}
+	return "", false
+}
+
+func resolveOmpConfig(homeDir, cliSubcommand string, lookupEnv func(string) (string, bool)) (string, string, bool) {
 	agentDir, sourcePrefix := resolveOmpOrPiAgentDir("omp", homeDir, lookupEnv)
 	if agentDir == "" {
 		return "", "", false
@@ -201,17 +221,13 @@ func resolveOmpConfig(homeDir string, lookupEnv func(string) (string, bool)) (st
 	if !ok {
 		return "", "", false
 	}
-	rawModel, found := parseNestedYAMLKey(string(data), "modelRoles", "default")
-	if !found {
-		return "", "", false
-	}
-	if model, valid := sanitizeHarnessModel("omp", rawModel); valid {
+	if model, valid := resolveOmpOrPiYAMLModel("omp", string(data), cliSubcommand); valid {
 		return model, "config:" + sourcePrefix + "/config.yml", true
 	}
 	return "", "", false
 }
 
-func resolvePiConfig(homeDir string, lookupEnv func(string) (string, bool)) (string, string, bool) {
+func resolvePiConfig(homeDir, cliSubcommand string, lookupEnv func(string) (string, bool)) (string, string, bool) {
 	agentDir, sourcePrefix := resolveOmpOrPiAgentDir("pi", homeDir, lookupEnv)
 	if agentDir == "" {
 		return "", "", false
@@ -219,10 +235,8 @@ func resolvePiConfig(homeDir string, lookupEnv func(string) (string, bool)) (str
 
 	yamlPath := filepath.Join(agentDir, "config.yml")
 	if data, ok := readFileLimited(yamlPath, maxConfigFileBytes); ok {
-		if rawModel, found := parseNestedYAMLKey(string(data), "modelRoles", "default"); found {
-			if model, valid := sanitizeHarnessModel("pi", rawModel); valid {
-				return model, "config:" + sourcePrefix + "/config.yml", true
-			}
+		if model, valid := resolveOmpOrPiYAMLModel("pi", string(data), cliSubcommand); valid {
+			return model, "config:" + sourcePrefix + "/config.yml", true
 		}
 	}
 
@@ -233,14 +247,23 @@ func resolvePiConfig(homeDir string, lookupEnv func(string) (string, bool)) (str
 			DefaultModel    string `json:"defaultModel"`
 			Model           string `json:"model"`
 			ModelRoles      struct {
+				Commit  string `json:"commit"`
+				Smol    string `json:"smol"`
 				Default string `json:"default"`
 			} `json:"modelRoles"`
 		}
 		var cfg piSettings
 		if err := json.Unmarshal(data, &cfg); err == nil {
-			if cfg.ModelRoles.Default != "" {
-				if model, valid := sanitizeHarnessModel("pi", cfg.ModelRoles.Default); valid {
-					return model, "config:" + sourcePrefix + "/settings.json", true
+			roleVals := map[string]string{
+				"commit":  cfg.ModelRoles.Commit,
+				"smol":    cfg.ModelRoles.Smol,
+				"default": cfg.ModelRoles.Default,
+			}
+			for _, roleKey := range ompConfigRoleKeys(cliSubcommand) {
+				if raw := roleVals[roleKey]; raw != "" {
+					if model, valid := sanitizeHarnessModel("pi", raw); valid {
+						return model, "config:" + sourcePrefix + "/settings.json", true
+					}
 				}
 			}
 			if cfg.DefaultModel != "" {

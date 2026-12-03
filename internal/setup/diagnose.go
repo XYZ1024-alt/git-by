@@ -47,6 +47,11 @@ type Diagnosis struct {
 	ShadowedBySystemGit  bool            `json:"shadowed_by_system_git"`
 	RealGitPath          string          `json:"real_git_path,omitempty"`
 	RealGitError         string          `json:"real_git_error,omitempty"`
+	HooksDir             string          `json:"hooks_dir"`
+	CommitMsgHookExists  bool            `json:"commit_msg_hook_exists"`
+	GlobalHooksPath      string          `json:"global_hooks_path,omitempty"`
+	PreviousHooksPath    string          `json:"previous_hooks_path,omitempty"`
+	GlobalHooksActive    bool            `json:"global_hooks_active"`
 	Profiles             []ProfileStatus `json:"profiles"`
 }
 
@@ -69,6 +74,7 @@ func Diagnose(opts DiagnoseOptions) Diagnosis {
 
 	baseDir := BaseDir(homeDir, lookup)
 	shimDir := filepath.Join(baseDir, "shims")
+	hooksDir := filepath.Join(baseDir, "hooks")
 	shimPath := filepath.Join(shimDir, ShimBinaryName(goos))
 	versionPath := filepath.Join(baseDir, VersionFileName)
 
@@ -76,6 +82,7 @@ func Diagnose(opts DiagnoseOptions) Diagnosis {
 		GOOS:           goos,
 		ShimDir:        shimDir,
 		ShimBinaryPath: shimPath,
+		HooksDir:       hooksDir,
 		AppVersion:     strings.TrimSpace(opts.AppVersion),
 	}
 
@@ -133,6 +140,26 @@ func Diagnose(opts DiagnoseOptions) Diagnosis {
 		diag.RealGitPath = realGit
 	} else {
 		diag.RealGitError = err.Error()
+	}
+
+	// 5b. Inspect global Git hooks fallback directory and git core.hooksPath.
+	commitMsgPath := filepath.Join(hooksDir, "commit-msg")
+	if info, err := os.Stat(commitMsgPath); err == nil && !info.IsDir() {
+		if (isWindows || runtime.GOOS == "windows" || info.Mode()&0o111 != 0) && IsManagedHookFile(commitMsgPath) {
+			diag.CommitMsgHookExists = true
+		}
+	}
+	if diag.RealGitPath != "" {
+		gitEnv := buildSetupGitEnv(homeDir, lookup)
+		if cur, _, err := gitConfigGlobalGet(diag.RealGitPath, gitEnv, "core.hooksPath"); err == nil && strings.TrimSpace(cur) != "" {
+			diag.GlobalHooksPath = cur
+			if sameHooksDirPath(cur, hooksDir, homeDir, isWindows) {
+				diag.GlobalHooksActive = true
+			}
+		}
+		if prev, _, err := gitConfigGlobalGet(diag.RealGitPath, gitEnv, "by.previousHooksPath"); err == nil && strings.TrimSpace(prev) != "" {
+			diag.PreviousHooksPath = prev
+		}
 	}
 
 	// 6. Inspect configured shell profiles.

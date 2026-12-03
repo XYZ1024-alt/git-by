@@ -1416,3 +1416,92 @@ func TestHasMergeHead_And_HeadAttribution(t *testing.T) {
 		t.Fatal("expected HasMergeHead=false after git merge --abort")
 	}
 }
+
+func TestUserHooksDirAndCommitUnwrapsManagedGlobalHooks(t *testing.T) {
+	env := setupTestRepo(t)
+	managedDir := filepath.Join(env.home, ".git-by", "hooks")
+	prevDir := filepath.Join(env.home, "prev-global-hooks")
+	if err := os.MkdirAll(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(prevDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place a poison pre-commit inside managedDir that would fail if Commit mirrored managedDir.
+	writeFile(t, filepath.Join(managedDir, "pre-commit"), "#!/bin/sh\necho 'managed poison ran' >&2\nexit 99\n", 0o755)
+
+	// Configure global core.hooksPath pointing to managedDir.
+	mustGit(t, env.repoDir, "config", "--global", "core.hooksPath", filepath.ToSlash(managedDir))
+
+	repo, err := Discover(env.repoDir)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	repo.ManagedGlobalHooksDir = managedDir
+
+	// 1. Without by.previousHooksPath and without repo-local override, unwraps to .git/hooks.
+	wantLocal := filepath.Join(repo.GitCommonDir, "hooks")
+	got, err := repo.UserHooksDir(managedDir)
+	if err != nil {
+		t.Fatalf("UserHooksDir: %v", err)
+	}
+	if !sameHooksPath(got, wantLocal) {
+		t.Fatalf("UserHooksDir = %q, want %q", got, wantLocal)
+	}
+	gotEff, err := repo.EffectiveHooksDir()
+	if err != nil || !sameHooksPath(gotEff, wantLocal) {
+		t.Fatalf("EffectiveHooksDir = (%q, %v), want %q", gotEff, err, wantLocal)
+	}
+
+	// Verify Repo.Commit mirrors .git/hooks (not managedDir) and executes repo-local pre-commit.
+	localMarker := filepath.Join(env.root, "local_precommit.txt")
+	writeFile(t, filepath.Join(wantLocal, "pre-commit"), "#!/bin/sh\necho ok > '"+hookExecPath(runtime.GOOS, localMarker)+"'\n", 0o755)
+	writeFile(t, filepath.Join(env.repoDir, "u1.txt"), "1\n", 0o644)
+	mustGit(t, env.repoDir, "add", "u1.txt")
+	var stderr bytes.Buffer
+	code, err := repo.Commit(CommitRequest{
+		AuthorName:  "Ada Lovelace by gpt-5",
+		AuthorEmail: "ada@analytical.engine",
+		Trailers:    []string{"Assisted-by: gpt-5"},
+		Args:        []string{"-m", "feat: unwrap managed hooks"},
+		Stderr:      &stderr,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("Commit with unwrapped global hooks failed: code=%d err=%v stderr=%s", code, err, stderr.String())
+	}
+	if _, statErr := os.Stat(localMarker); statErr != nil {
+		t.Fatalf("expected repo-local pre-commit to run via unwrap: %v", statErr)
+	}
+
+	// 2. With by.previousHooksPath set, unwraps to by.previousHooksPath.
+	mustGit(t, env.repoDir, "config", "--global", "by.previousHooksPath", filepath.ToSlash(prevDir))
+	gotPrev, err := repo.UserHooksDir(managedDir)
+	if err != nil {
+		t.Fatalf("UserHooksDir with previousHooksPath: %v", err)
+	}
+	if !sameHooksPath(gotPrev, prevDir) {
+		t.Fatalf("UserHooksDir = %q, want prevDir %q", gotPrev, prevDir)
+	}
+
+	// 3. Self-referential by.previousHooksPath pointing back to managedDir falls back to .git/hooks.
+	mustGit(t, env.repoDir, "config", "--global", "by.previousHooksPath", filepath.ToSlash(managedDir))
+	gotSafe, err := repo.UserHooksDir(managedDir)
+	if err != nil {
+		t.Fatalf("UserHooksDir self-ref guard: %v", err)
+	}
+	if !sameHooksPath(gotSafe, wantLocal) {
+		t.Fatalf("UserHooksDir self-ref = %q, want %q", gotSafe, wantLocal)
+	}
+
+	// 4. Repo-local core.hooksPath (e.g. .husky) wins untouched over global managed hooks.
+	mustGit(t, env.repoDir, "config", "core.hooksPath", ".husky")
+	gotHusky, err := repo.UserHooksDir(managedDir)
+	if err != nil {
+		t.Fatalf("UserHooksDir repo-local .husky: %v", err)
+	}
+	wantHusky := filepath.Join(env.repoDir, ".husky")
+	if !sameHooksPath(gotHusky, wantHusky) {
+		t.Fatalf("UserHooksDir repo-local = %q, want %q", gotHusky, wantHusky)
+	}
+}

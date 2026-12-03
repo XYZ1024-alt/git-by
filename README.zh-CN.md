@@ -24,7 +24,7 @@
 
 ## 项目概览
 
-`git-by` 是一款纯 Go 标准库编写、零外部依赖（`CGO_ENABLED=0`）的 **`$PATH` Git 二进制包装器（Shim）+ 被动进程/会话探针 + 原生 `git by` CLI**。它在 Git 计算 Commit 哈希与加密签名**之前**单趟注入 AI 溯源信息——开发者与各类编程 Agent 照常执行原生 `git commit` 即可，无需改动任何 Agent 的提示词或配置目录。
+`git-by` 是一款纯 Go 标准库编写、零外部依赖（`CGO_ENABLED=0`）的**双层溯源引擎（`$PATH` Git Shim + 全局 `~/.git-by/hooks` 兜底）+ 被动进程/会话探针 + 原生 `git by` CLI**。它在 Git 计算 Commit 哈希与加密签名**之前**单趟注入 AI 溯源信息——开发者与各类编程 Agent 照常执行原生 `git commit`（或 Oh My Pi `d.commit()` / `omp commit` 等进程内 `gitoxide`/`libgit2` 提交）即可，无需改动任何 Agent 的提示词或配置目录。
 
 ```text
 $ git log -1 --format=fuller
@@ -104,7 +104,9 @@ git clone https://github.com/XYZ1024-alt/git-by.git && cd git-by && make install
 git by setup
 ```
 
-`git by setup` 会部署 `~/.git-by/shims/git`（Windows 为 `%USERPROFILE%\.git-by\shims\git.exe`，可通过 `GIT_BY_HOME` 自定义根目录），并通过受控的 `# >>> git-by initialize >>>` 标记块将其幂等置顶至各 Shell 的 `$PATH`：
+`git by setup` 默认部署双层拦截架构：
+1. **`~/.git-by/shims/git`**（Windows 为 `%USERPROFILE%\.git-by\shims\git.exe`，可通过 `GIT_BY_HOME` 自定义根目录），并通过受控的 `# >>> git-by initialize >>>` 标记块幂等置顶至各 Shell 的 `$PATH`。
+2. **`~/.git-by/hooks/` 与全局 `core.hooksPath`**，为绕过 `$PATH` 的进程内 `gitoxide`/`libgit2` 客户端（如 Oh My Pi `d.commit()`、`omp commit`）提供透明的 `commit-msg` 兜底注入。若宿主机此前已配置全局 `core.hooksPath`，将自动保存至 `by.previousHooksPath` 并与各仓库本地 `.git/hooks/*` 无缝链式转发（执行 `git by setup --uninstall` 时完整还原）；传入 `--no-hooks` 可跳过全局钩子安装。
 
 | 平台 | 默认 `git by setup` 写入目标（无需管理员权限） | 实现细节 |
 | :--- | :--- | :--- |
@@ -162,8 +164,9 @@ git config by.enabled false                    # 在当前仓库关闭被动 Shi
    - `claude-code`（`CLAUDE_CODE_SESSION_ID`）：`~/.claude/projects/*/<uuid>.jsonl`（提取最后一条 `assistant` 的 `message.model`）。
    - `codex`（`CODEX_THREAD_ID`）：`$CODEX_HOME/sessions/*/*/*/rollout-*-<uuid>.jsonl`（提取最后一条 `turn_context.payload.model`）。
    - `opencode`（`OPENCODE_SESSION_ID`）：仅解析纯 JSON 会话元数据（遇 SQLite `opencode.db` 静默跳过，坚守零外部依赖）。
+   - `omp` / `pi`（`PI_SESSION_FILE` / `PI_SESSION_ID`）：反向扫描精确绑定的会话 `.jsonl`，提取当前生效模型与 `runtime.version`。
    - **严格多会话隔离：** 缺乏唯一会话 ID 时**严禁**按目录 `mtime` 盲扫，彻底杜绝多窗口并行会话串台。
-7. **消毒后的公开静态配置兜底** — 读取上限 `64 KiB`（仓库级优先于用户级：`.claude/settings.local.json`、`.claude/settings.json`、`~/.claude/settings.json`、`$CODEX_HOME/config.toml` / `~/.codex/config.toml`、`.gemini/settings.json`、`opencode.json`、`.aider.conf.yml`）。所有来自外部或仓库文件的不可信值均须通过严格白名单校验（仅允许 `[A-Za-z0-9._:+/@-]`、上限 `128` 字节，拒绝空格、`\r`/`\n`、`<>` 与控制字符），非法值直接丢弃，阻断恶意仓库注入伪造 Author 或 Trailer。
+7. **消毒后的公开静态配置兜底** — 读取上限 `64 KiB`（仓库级优先于用户级：`.claude/settings.local.json`、`.claude/settings.json`、`~/.claude/settings.json`、`$CODEX_HOME/config.toml` / `~/.codex/config.toml`、`.gemini/settings.json`、`opencode.json`、`~/.omp/agent/config.yml`——当执行 `omp commit` 时按 `modelRoles.commit` → `smol` → `default` 顺序解析、`~/.pi/agent/config.yml` / `settings.json`、`.aider.conf.yml`）。所有来自外部或仓库文件的不可信值均须通过严格白名单校验（仅允许 `[A-Za-z0-9._:+/@-]`、上限 `128` 字节，拒绝空格、`\r`/`\n`、`<>` 与控制字符），非法值直接丢弃，阻断恶意仓库注入伪造 Author 或 Trailer。
 8. **Harness-only 回退** — 对于 Antigravity、Cursor、Windsurf 等不暴露动态模型的 GUI IDE，回退生成 `Author: <Name> by <harness>`、`Assisted-by: <harness>` 与 `X-Agent-Harness: <harness>`，绝不伪造 `X-Agent-Implementer`。
 
 ### 最近祖先优先（Innermost-Agent-Wins）与提交门禁保护
@@ -369,9 +372,10 @@ flowchart TD
 <br />
 
 **`git by setup`**
-- `--no-path` — 仅部署或更新 `~/.git-by/shims/git`，不修改任何 Shell Profile 或 Windows 注册表
+- `--no-path` — 跳过修改任何 Shell Profile 或 Windows 注册表
+- `--no-hooks` — 跳过安装 `~/.git-by/hooks` 与配置全局 `core.hooksPath`
 - `--system` — 仅 Windows（需在以管理员身份运行的终端中执行）：在系统 `Machine PATH` 中置顶或移除 `%USERPROFILE%\.git-by\shims` 并广播 `WM_SETTINGCHANGE`
-- `--uninstall`（别名 `--remove`）— 删除 Shim 文件并无损剥离各配置中的 `# >>> git-by initialize >>>` 标记块
+- `--uninstall`（别名 `--remove`）— 删除 Shim 文件、移除受管全局钩子（并还原 `by.previousHooksPath`）以及无损剥离各配置中的 `# >>> git-by initialize >>>` 标记块
 - `--dry-run` — 仅预览变更计划，零磁盘及注册表写入
 - `--no-color` — 禁用 ANSI 颜色输出
 
@@ -433,7 +437,7 @@ flowchart TD
 1. **不经过 `$PATH` Shim 的 Git 调用路径**
    - **Git 自身派生的内部子进程：** Git 主程序启动后会自动把自身的 `--exec-path`（如 `/usr/libexec/git-core`）插到子进程 `$PATH` 最前面。因此 `git rebase --continue`、`git cherry-pick`、`git revert` 自动生成的续跑提交、Git Hooks 内部调用的 `git`、`!` 开头的 Shell 别名以及 `git-flow` 等外部扩展子命令不会再次经过 `$PATH` Shim。
    - **非 `commit` 子命令产生的提交：** `git merge`（非快进自动合并提交）、`git am` 与 `git pull` 不会触发 `commit` 拦截门禁。
-   - **绕过 `$PATH` 的客户端：** 内嵌 `libgit2` / `go-git` 的图形客户端（如 GitHub Desktop）、在设置中硬编码了绝对路径（如 VS Code `git.path` 指向 `/usr/bin/git`）的工具，以及 Windows 未启用 `git by setup --system` 时以 `pwsh -NoProfile` 或直接 `CreateProcess("git")` 拉起的子进程。
+   - **绕过 `$PATH` 的客户端：** 遵循全局 `core.hooksPath` 的进程内 `gitoxide` / `libgit2` 客户端（如 Oh My Pi `d.commit()` 与 `omp commit`）已由默认安装的全局 `~/.git-by/hooks/commit-msg` 兜底覆盖（自动写入规范 AI Trailers，保持 Git `Author` 姓名不变）；而既绕过 `$PATH` 又完全不执行 Git Hooks 的客户端仍不在自动捕获范围内。
 2. **多运行环境需分别独立安装**
    - WSL2 各发行版、Remote-SSH 远端主机、Dev Containers 与 Docker 容器均拥有各自独立的 `$PATH` 与进程命名空间，需在对应环境内分别运行 `git by setup`，并在首次安装后重启正在运行的 IDE / Agent 进程。
 3. **Subagent 识别粒度与 AI 原生 IDE 全覆盖行为**

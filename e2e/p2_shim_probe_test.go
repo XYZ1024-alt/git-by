@@ -650,3 +650,133 @@ func main() {
 		t.Fatalf("outer ANTIGRAVITY_AGENT leaked despite closer claude process:\n%s", show)
 	}
 }
+
+func TestP2_GlobalHookFallbackOmpCommitAndDualLayerCoordination(t *testing.T) {
+	env := NewTestEnv(t)
+	shimDir, _ := env.InstallShim(t)
+	repo := env.InitRepo("p2-global-hooks")
+	repo.CommitHuman(t, "seed.txt", "seed\n", "chore: seed")
+
+	// 1. Bypass $PATH shim (use realGit directly, NOT shimEnv) with Oh My Pi PI_SESSION_FILE.
+	sessPath := env.WriteHomeFile(t,
+		".omp/agent/sessions/proj-live/2026-12-03T12-00-00Z_omp-live-1.jsonl",
+		`{"type":"session","id":"omp-live-1"}`+"\n"+
+			`{"type":"model_change","model":"magpie/claude-opus-5-5:high","runtime":{"version":"19.4.1"}}`+"\n",
+	)
+	repo.WriteFile(t, "interactive.go", "package main\nfunc Interactive() {}\n")
+	repo.MustGit(t, "add", "interactive.go")
+	env.RunGit(repo.Dir, map[string]string{
+		"PI_SESSION_FILE": sessPath,
+		"PI_SESSION_ID":   "omp-live-1",
+	}, "", "commit", "-m", "feat: omp interactive d.commit fallback").RequireSuccess(t, "bypass shim omp interactive commit")
+
+	body1 := repo.MustGit(t, "log", "-1", "--format=%B")
+	for _, want := range []string{
+		"Assisted-by: omp:claude-opus-5-5",
+		"X-Agent-Implementer: magpie/claude-opus-5-5",
+		"X-Agent-Harness: omp@19.4.1",
+	} {
+		if !strings.Contains(body1, want) {
+			t.Fatalf("global hook fallback missing %q:\n%s", want, body1)
+		}
+	}
+
+	// 2. Live process-tree `omp commit` bypassing $PATH shim resolves modelRoles.commit over default!
+	env.WriteHomeFile(t, ".omp/agent/config.yml", strings.Join([]string{
+		"modelRoles:",
+		"  default: magpie/claude-opus-5-5:high",
+		"  smol: magpie/deepseek-v4-1-flash-1017",
+		"  commit: magpie/gpt-5.3-mini:low",
+	}, "\n")+"\n")
+
+	launcherDir := t.TempDir()
+	srcPath := filepath.Join(launcherDir, "main.go")
+	src := `package main
+import (
+	"os"
+	"os/exec"
+)
+func main() {
+	args := os.Args[1:]
+	for i, a := range args {
+		if a == "--" && i+1 < len(args) {
+			cmd := exec.Command(args[i+1], args[i+2:]...)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			cmd.Stdin = os.Stdin
+			if err := cmd.Run(); err != nil {
+				if ee, ok := err.(*exec.ExitError); ok {
+					os.Exit(ee.ExitCode())
+				}
+				os.Exit(1)
+			}
+			return
+		}
+	}
+	os.Exit(2)
+}
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ompBin := filepath.Join(launcherDir, "omp")
+	if runtime.GOOS == "windows" {
+		ompBin += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", ompBin, srcPath).CombinedOutput(); err != nil {
+		t.Fatalf("build omp launcher: %v\n%s", err, string(out))
+	}
+
+	repo.WriteFile(t, "omp_cli_commit.go", "package main\nfunc OmpCommit() {}\n")
+	repo.MustGit(t, "add", "omp_cli_commit.go")
+
+	// Invoke realGitPath directly from inside `omp commit` so $PATH shim is bypassed
+	// and global ~/.git-by/hooks/commit-msg resolves modelRoles.commit from live process tree!
+	ompCmd := exec.Command(ompBin, "commit", "--", realGitPath, "commit", "-m", "feat: omp commit cli role")
+	ompCmd.Dir = repo.Dir
+	ompCmd.Env = env.buildEnv(map[string]string{
+		"GIT_BY_NO_PROCESS_PROBE": "",
+	})
+	if out, err := ompCmd.CombinedOutput(); err != nil {
+		t.Fatalf("omp commit launcher failed: %v\n%s", err, string(out))
+	}
+
+	body2 := repo.MustGit(t, "log", "-1", "--format=%B")
+	for _, want := range []string{
+		"Assisted-by: omp:gpt-5.3-mini",
+		"X-Agent-Implementer: magpie/gpt-5.3-mini",
+		"X-Agent-Harness: omp",
+	} {
+		if !strings.Contains(body2, want) {
+			t.Fatalf("omp commit live hook fallback missing %q:\n%s", want, body2)
+		}
+	}
+	if strings.Contains(body2, "claude-opus-5-5") {
+		t.Fatalf("omp commit resolved modelRoles.default instead of modelRoles.commit:\n%s", body2)
+	}
+
+	// 3. Shim + global hook both active with repo-local pre-commit: zero duplicate execution & --no-by works.
+	shimEnv := env.WithShimFirstPATH(shimDir)
+	preTrace := filepath.Join(env.Root, "e2e-pre.log")
+	w4WriteExecScript(t, filepath.Join(repo.Dir, ".git", "hooks", "pre-commit"),
+		"#!/bin/sh\necho RAN >> \""+filepath.ToSlash(preTrace)+"\"\n")
+
+	repo.WriteFile(t, "both.go", "package main\nfunc Both() {}\n")
+	repo.MustGit(t, "add", "both.go")
+	shimEnv.RunGit(repo.Dir, map[string]string{"PI_SESSION_FILE": sessPath}, "", "commit", "-m", "feat: shim plus global hook").RequireSuccess(t, "dual layer commit")
+	if b, err := os.ReadFile(preTrace); err != nil || strings.Count(string(b), "RAN") != 1 {
+		t.Fatalf("dual layer ran repo pre-commit wrong number of times: err=%v log=%q", err, string(b))
+	}
+
+	_ = os.Remove(preTrace)
+	repo.WriteFile(t, "noby.go", "package main\nfunc NoBy() {}\n")
+	repo.MustGit(t, "add", "noby.go")
+	shimEnv.RunGit(repo.Dir, map[string]string{"PI_SESSION_FILE": sessPath}, "", "commit", "--no-by", "-m", "chore: suppress both layers").RequireSuccess(t, "dual layer --no-by")
+	if b, err := os.ReadFile(preTrace); err != nil || strings.Count(string(b), "RAN") != 1 {
+		t.Fatalf("--no-by ran repo pre-commit wrong number of times: err=%v log=%q", err, string(b))
+	}
+	noByShow := repo.CommitShow(t, "HEAD")
+	if strings.Contains(noByShow, "Assisted-by:") || strings.Contains(noByShow, " by ") {
+		t.Fatalf("--no-by leaked attribution:\n%s", noByShow)
+	}
+}

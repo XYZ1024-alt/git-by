@@ -487,6 +487,101 @@ func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
 		}
 	})
 
+	t.Run("omp commit subcommand prioritizes modelRoles.commit then smol then default and attaches version", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, ".omp", "agent", "config.yml")
+		mustWriteFile(t, cfgPath, strings.Join([]string{
+			"modelRoles:",
+			"  default: magpie/claude-opus-5-5:high",
+			"  smol: magpie/deepseek-v4-1-flash-1017:medium",
+			"  commit: magpie/gpt-5.3-mini:low",
+		}, "\n"))
+
+		// 1. Direct `omp commit` picks modelRoles.commit over default/smol.
+		resCommit := Detect(Options{
+			HomeDir:   home,
+			LookupEnv: envMap(nil),
+			ProcessChain: []ProcessInfo{
+				{PID: 51, Name: "omp.exe", Args: []string{"omp", "commit", "--push"}},
+			},
+		})
+		if resCommit.Harness != "omp" || resCommit.Model != "magpie/gpt-5.3-mini" || resCommit.ModelSource != "config:~/.omp/agent/config.yml" {
+			t.Fatalf("omp commit expected modelRoles.commit, got %+v", resCommit)
+		}
+
+		// 2. Leading flags (`-v`, `--no-color`, `--cwd <dir>`, `-C <dir>`) are skipped before subcommand.
+		resWithFlags := Detect(Options{
+			HomeDir:   home,
+			LookupEnv: envMap(nil),
+			ProcessChain: []ProcessInfo{
+				{PID: 52, Name: "omp", Args: []string{"omp", "-v", "--no-color", "--cwd", "/tmp/work", "-C", "/repo", "commit", "--dry-run"}},
+			},
+		})
+		if resWithFlags.Model != "magpie/gpt-5.3-mini" {
+			t.Fatalf("omp with leading flags expected modelRoles.commit, got %+v", resWithFlags)
+		}
+
+		// 3. Interpreter invocation (`bun /path/@oh-my-pi/cli/index.js commit`) extracts subcommand after script arg.
+		resBun := Detect(Options{
+			HomeDir:   home,
+			LookupEnv: envMap(nil),
+			ProcessChain: []ProcessInfo{
+				{PID: 53, Name: "bun.exe", Args: []string{"bun", "/home/u/.bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js", "--no-color", "commit"}},
+			},
+		})
+		if resBun.Harness != "omp" || resBun.Model != "magpie/gpt-5.3-mini" {
+			t.Fatalf("bun @oh-my-pi commit expected modelRoles.commit, got %+v", resBun)
+		}
+
+		// 4. Non-commit subcommand uses modelRoles.default.
+		resOther := Detect(Options{
+			HomeDir:   home,
+			LookupEnv: envMap(nil),
+			ProcessChain: []ProcessInfo{
+				{PID: 54, Name: "omp.exe", Args: []string{"omp", "review"}},
+			},
+		})
+		if resOther.Model != "magpie/claude-opus-5-5" {
+			t.Fatalf("non-commit subcommand expected modelRoles.default, got %+v", resOther)
+		}
+
+		// 5. Fallback chain: without commit role -> smol; without commit/smol -> default.
+		mustWriteFile(t, cfgPath, "modelRoles:\n  default: magpie/claude-opus-5-5\n  smol: magpie/deepseek-v4-1-flash-1017\n")
+		resSmol := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 55, Name: "omp", Args: []string{"omp", "commit"}}},
+		})
+		if resSmol.Model != "magpie/deepseek-v4-1-flash-1017" {
+			t.Fatalf("omp commit fallback to smol failed: %+v", resSmol)
+		}
+
+		mustWriteFile(t, cfgPath, "modelRoles:\n  default: magpie/claude-opus-5-5\n")
+		resDefault := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 56, Name: "omp", Args: []string{"omp", "commit"}}},
+		})
+		if resDefault.Model != "magpie/claude-opus-5-5" {
+			t.Fatalf("omp commit fallback to default failed: %+v", resDefault)
+		}
+
+		// 6. Step D attaches omp@version when PI_SESSION_FILE carries runtime.version (even without a session model).
+		mustWriteFile(t, cfgPath, "modelRoles:\n  commit: magpie/gpt-5.3-mini\n  default: magpie/claude-opus-5-5\n")
+		sessOnlyVer := filepath.Join(home, ".omp", "agent", "sessions", "proj", "2026-12-03T10-00-00Z_ver-only.jsonl")
+		mustWriteFile(t, sessOnlyVer, `{"type":"session","id":"ver-only","runtime":{"version":"19.4.1"}}`+"\n")
+		resWithVer := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"PI_SESSION_FILE": sessOnlyVer,
+			}),
+			ProcessChain: []ProcessInfo{{PID: 57, Name: "omp.exe", Args: []string{"omp", "commit"}}},
+		})
+		if resWithVer.Harness != "omp@19.4.1" || resWithVer.Model != "magpie/gpt-5.3-mini" {
+			t.Fatalf("omp commit Step D with session runtime.version got %+v, want omp@19.4.1 + magpie/gpt-5.3-mini", resWithVer)
+		}
+	})
+
 	t.Run("pi config.yml and settings.json fallback", func(t *testing.T) {
 		home := t.TempDir()
 		mustWriteFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5:medium"}`)
@@ -499,7 +594,7 @@ func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
 			t.Fatalf("unexpected pi settings.json result: %+v", resJSON)
 		}
 
-		mustWriteFile(t, filepath.Join(home, ".pi", "agent", "config.yml"), "modelRoles:\n  default: magpie/claude-opus-5-5:low\n")
+		mustWriteFile(t, filepath.Join(home, ".pi", "agent", "config.yml"), "modelRoles:\n  commit: magpie/gpt-5.3-mini\n  default: magpie/claude-opus-5-5:low\n")
 		resYAML := Detect(Options{
 			HomeDir:      home,
 			LookupEnv:    envMap(map[string]string{"PI_CODING_AGENT": "1"}),
@@ -507,6 +602,15 @@ func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
 		})
 		if resYAML.Harness != "pi" || resYAML.Model != "magpie/claude-opus-5-5" || resYAML.ModelSource != "config:~/.pi/agent/config.yml" {
 			t.Fatalf("unexpected pi config.yml result: %+v", resYAML)
+		}
+
+		resPiCommit := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 60, Name: "pi", Args: []string{"pi", "commit"}}},
+		})
+		if resPiCommit.Harness != "pi" || resPiCommit.Model != "magpie/gpt-5.3-mini" || resPiCommit.ModelSource != "config:~/.pi/agent/config.yml" {
+			t.Fatalf("unexpected pi commit config.yml result: %+v", resPiCommit)
 		}
 	})
 }

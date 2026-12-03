@@ -14,7 +14,7 @@ import (
 	"github.com/XYZ1024-alt/git-by/internal/shim"
 )
 
-var version = "1.0.1"
+var version = "1.0.2"
 
 func main() {
 	exePath, _ := os.Executable()
@@ -113,6 +113,16 @@ func (a *App) resolveShimDir(homeDir string) string {
 	return setup.ShimDir(homeDir, lookup)
 }
 
+func (a *App) resolveHooksDir(homeDir string) string {
+	lookup := a.envLookup()
+	if homeDir == "" {
+		if v, ok := lookup("GIT_BY_HOME"); !ok || strings.TrimSpace(v) == "" {
+			return ""
+		}
+	}
+	return setup.HooksDir(homeDir, lookup)
+}
+
 func (a *App) resolveRealGit(exePath string) (string, error) {
 	lookup := a.envLookup()
 	homeDir, _ := a.resolveHomeDir()
@@ -131,7 +141,13 @@ func (a *App) realGitOrDefault() string {
 }
 
 func (a *App) discoverRepo() (*git.Repo, error) {
-	return git.DiscoverTarget(a.workDir, a.realGitOrDefault(), nil, "", "", a.envLookup())
+	repo, err := git.DiscoverTarget(a.workDir, a.realGitOrDefault(), nil, "", "", a.envLookup())
+	if err != nil {
+		return nil, err
+	}
+	homeDir, _ := a.resolveHomeDir()
+	repo.ManagedGlobalHooksDir = a.resolveHooksDir(homeDir)
+	return repo, nil
 }
 
 func (a *App) runProbe(repoRoot string) probe.Result {
@@ -201,6 +217,8 @@ func (a *App) Run(args []string) int {
 		return a.cmdStats(rest)
 	case "completion":
 		return a.cmdCompletion(rest)
+	case "hook":
+		return a.cmdHook(rest)
 	default:
 		fmt.Fprintf(a.stderr, "git-by: unknown command %q\n\nRun 'git by help' for usage.\n", sub)
 		return 1
@@ -352,7 +370,7 @@ Query, Audit & Diagnostics:
   doctor [flags]               Diagnose PATH shim, real git, passive probe & session health
 
 Setup & Insights:
-  setup [flags]                Install or remove the ~/.git-by/shims/git PATH wrapper
+  setup [flags]                Install or remove the PATH git shim & global hooks fallback
   stats [flags]                Analyze Human vs AI provenance and generate SVG badges
   completion <shell>           Generate shell completions (bash|zsh|fish|powershell)
 
