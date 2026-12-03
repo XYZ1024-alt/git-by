@@ -198,6 +198,94 @@ func TestSessionAdaptersMultiSessionIsolationAndLargeToolResult(t *testing.T) {
 			t.Fatalf("unexpected opencode session result: %+v", resJSON)
 		}
 	})
+
+	t.Run("omp PI_SESSION_FILE skips smol/tiny/commit roles and attaches runtime.version", func(t *testing.T) {
+		home := t.TempDir()
+		sessPath := filepath.Join(home, ".omp", "agent", "sessions", "--D--repo--", "2026-12-03T10-00-00-000Z_01a23456-7890-7000-8000-000000000001.jsonl")
+		var b strings.Builder
+		b.WriteString(`{"type":"session","id":"01a23456-7890-7000-8000-000000000001"}` + "\n")
+		b.WriteString(`{"type":"model_change","model":"magpie/claude-opus-5-5:high","runtime":{"version":"19.2.1"}}` + "\n")
+		b.WriteString(`{"type":"model_change","model":"magpie/deepseek-v4-1-flash-1017","role":"smol","runtime":{"version":"19.2.1"}}` + "\n")
+		b.WriteString(`{"type":"model_change","model":"magpie/deepseek-v4-1-flash-1017","role":"tiny","runtime":{"version":"19.2.1"}}` + "\n")
+		b.WriteString(`{"type":"model_change","model":"magpie/deepseek-v4-1-flash-1017","role":"commit","runtime":{"version":"19.2.1"}}` + "\n")
+		mustWriteFile(t, sessPath, b.String())
+
+		// Step C resolution via PI_SESSION_FILE (no process chain -> .omp path maps to omp).
+		res := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"PI_SESSION_FILE": sessPath,
+			}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if !res.Detected {
+			t.Fatal("expected detection")
+		}
+		if res.Harness != "omp@19.2.1" {
+			t.Errorf("Harness = %q, want omp@19.2.1", res.Harness)
+		}
+		if res.HarnessSource != "env:PI_SESSION_FILE" {
+			t.Errorf("HarnessSource = %q, want env:PI_SESSION_FILE", res.HarnessSource)
+		}
+		if res.Model != "magpie/claude-opus-5-5" {
+			t.Errorf("Model = %q, want magpie/claude-opus-5-5", res.Model)
+		}
+		if res.ModelSource != "session:PI_SESSION_FILE" {
+			t.Errorf("ModelSource = %q, want session:PI_SESSION_FILE", res.ModelSource)
+		}
+
+		// Step A (PI_MODEL + PI_PROVIDER) also enriches Harness with runtime.version from PI_SESSION_FILE.
+		resEnv := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"PI_PROVIDER":     "magpie",
+				"PI_MODEL":        "deepseek-v4-1-flash-1017:medium",
+				"PI_SESSION_FILE": sessPath,
+			}),
+			ProcessChain: []ProcessInfo{{PID: 88, Name: "omp.exe"}},
+		})
+		if resEnv.Harness != "omp@19.2.1" || resEnv.Model != "magpie/deepseek-v4-1-flash-1017" || resEnv.ModelSource != "env:PI_MODEL" {
+			t.Fatalf("expected Step A model with enriched omp version, got %+v", resEnv)
+		}
+	})
+
+	t.Run("omp assistant message entry and PI_SESSION_ID isolation", func(t *testing.T) {
+		home := t.TempDir()
+		otherSess := filepath.Join(home, ".omp", "agent", "sessions", "proj-a", "2026-12-03T12-00-00Z_other-sess.jsonl")
+		mustWriteFile(t, otherSess, `{"type":"model_change","model":"openai/gpt-5","runtime":{"version":"19.4.1"}}`+"\n")
+
+		targetSess := filepath.Join(home, ".omp", "agent", "sessions", "proj-b", "2026-12-03T10-00-00Z_sess-omp-42.jsonl")
+		var b strings.Builder
+		b.WriteString(`{"type":"session","id":"sess-omp-42"}` + "\n")
+		b.WriteString(`{"type":"message","runtime":{"version":"19.4.1"},"message":{"role":"assistant","provider":"magpie","model":"claude-opus-5-5"}}` + "\n")
+		mustWriteFile(t, targetSess, b.String())
+
+		res := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"PI_SESSION_ID": "sess-omp-42",
+			}),
+			ProcessChain: []ProcessInfo{{PID: 77, Name: "omp.exe"}},
+		})
+		if res.Harness != "omp@19.4.1" || res.Model != "magpie/claude-opus-5-5" || res.ModelSource != "session:PI_SESSION_ID" {
+			t.Fatalf("unexpected omp PI_SESSION_ID result: %+v", res)
+		}
+
+		// Non-.jsonl PI_SESSION_FILE and unsafe PI_SESSION_ID must be ignored.
+		txtFile := filepath.Join(home, "not-session.txt")
+		mustWriteFile(t, txtFile, `{"type":"model_change","model":"magpie/claude-opus-5-5"}`+"\n")
+		resBad := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"PI_SESSION_FILE": txtFile,
+				"PI_SESSION_ID":   "*",
+			}),
+			ProcessChain: []ProcessInfo{{PID: 77, Name: "omp.exe"}},
+		})
+		if resBad.Model != "" {
+			t.Fatalf("unsafe session inputs should not resolve model, got %+v", resBad)
+		}
+	})
 }
 
 func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
@@ -345,6 +433,80 @@ func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
 		})
 		if res.Model != "deepseek/deepseek-reasoner" || res.ModelSource != "config:~/.aider.conf.yml" {
 			t.Fatalf("unexpected aider config result: %+v", res)
+		}
+	})
+
+	t.Run("omp config.yml modelRoles.default with thinking-level suffix and injection rejection", func(t *testing.T) {
+		home := t.TempDir()
+		cfgYAML := strings.Join([]string{
+			"otherSection:",
+			"  default: wrong/model",
+			"modelRoles:",
+			"  web: web/exa",
+			"  nested:",
+			"    default: wrong/nested-model",
+			"  default: magpie/claude-opus-5-5:high # inline comment",
+			"  smol: magpie/deepseek-v4-1-flash-1017:high",
+		}, "\n")
+		mustWriteFile(t, filepath.Join(home, ".omp", "agent", "config.yml"), cfgYAML)
+
+		res := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 42, Name: "omp.exe"}},
+		})
+		if res.Harness != "omp" || res.Model != "magpie/claude-opus-5-5" || res.ModelSource != "config:~/.omp/agent/config.yml" {
+			t.Fatalf("unexpected omp config.yml result: %+v", res)
+		}
+
+		// Custom OMP_CODING_AGENT_DIR overrides default ~/.omp/agent and does not leak raw path in ModelSource.
+		customDir := filepath.Join(home, "custom-omp-dir")
+		mustWriteFile(t, filepath.Join(customDir, "config.yml"), "modelRoles:\n  default: \"magpie/deepseek-v4-1-flash-1017:max\"\n")
+		resCustom := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"OMP_CODING_AGENT_DIR": customDir,
+			}),
+			ProcessChain: []ProcessInfo{{PID: 42, Name: "omp.exe"}},
+		})
+		if resCustom.Model != "magpie/deepseek-v4-1-flash-1017" || resCustom.ModelSource != "config:$OMP_CODING_AGENT_DIR/config.yml" {
+			t.Fatalf("unexpected custom omp config result: %+v", resCustom)
+		}
+
+		// Newline injection in config.yml must be rejected.
+		mustWriteFile(t, filepath.Join(customDir, "config.yml"), "modelRoles:\n  default: \"magpie/claude-opus-5-5:high\\nEvil: injected\"\n")
+		resInject := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"OMP_CODING_AGENT_DIR": customDir,
+			}),
+			ProcessChain: []ProcessInfo{{PID: 42, Name: "omp.exe"}},
+		})
+		if resInject.Model != "" {
+			t.Fatalf("expected injection in omp config.yml to be rejected, got %+v", resInject)
+		}
+	})
+
+	t.Run("pi config.yml and settings.json fallback", func(t *testing.T) {
+		home := t.TempDir()
+		mustWriteFile(t, filepath.Join(home, ".pi", "agent", "settings.json"), `{"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-5:medium"}`)
+		resJSON := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(map[string]string{"PI_CODING_AGENT": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resJSON.Harness != "pi" || resJSON.Model != "anthropic/claude-sonnet-4-5" || resJSON.ModelSource != "config:~/.pi/agent/settings.json" {
+			t.Fatalf("unexpected pi settings.json result: %+v", resJSON)
+		}
+
+		mustWriteFile(t, filepath.Join(home, ".pi", "agent", "config.yml"), "modelRoles:\n  default: magpie/claude-opus-5-5:low\n")
+		resYAML := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(map[string]string{"PI_CODING_AGENT": "1"}),
+			ProcessChain: []ProcessInfo{},
+		})
+		if resYAML.Harness != "pi" || resYAML.Model != "magpie/claude-opus-5-5" || resYAML.ModelSource != "config:~/.pi/agent/config.yml" {
+			t.Fatalf("unexpected pi config.yml result: %+v", resYAML)
 		}
 	})
 }

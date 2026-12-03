@@ -364,6 +364,7 @@ func TestDetectProcessFingerprintsTable(t *testing.T) {
 		{name: "pi-coding-agent", proc: ProcessInfo{PID: 10, Name: "pi-coding-agent"}, wantDetect: true, wantHarness: "pi"},
 		{name: "omp binary", proc: ProcessInfo{PID: 10, Name: "omp"}, wantDetect: true, wantHarness: "omp"},
 		{name: "oh-my-pi script", proc: ProcessInfo{PID: 10, Name: "bun", Args: []string{"bun", "/opt/oh-my-pi/index.ts"}}, wantDetect: true, wantHarness: "omp"},
+		{name: "oh-my-pi scoped package", proc: ProcessInfo{PID: 10, Name: "bun", Args: []string{"bun", "/usr/lib/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js"}}, wantDetect: true, wantHarness: "omp"},
 		{name: "aider binary", proc: ProcessInfo{PID: 10, Name: "aider"}, wantDetect: true, wantHarness: "aider"},
 		{name: "goose binary", proc: ProcessInfo{PID: 10, Name: "goose"}, wantDetect: true, wantHarness: "goose"},
 		{name: "crush binary", proc: ProcessInfo{PID: 10, Name: "crush"}, wantDetect: true, wantHarness: "crush"},
@@ -491,6 +492,56 @@ func TestDetectEnvAndMultiplexerDetainting(t *testing.T) {
 			wantHarness: "antigravity",
 			wantSource:  "env:ANTIGRAVITY_AGENT",
 		},
+		{
+			name:        "OMP_MODEL maps to omp",
+			env:         map[string]string{"OMP_MODEL": "magpie/claude-opus-5-5:high"},
+			chain:       []ProcessInfo{{PID: 10, PPID: 1, Name: "pwsh.exe"}},
+			wantDetect:  true,
+			wantHarness: "omp",
+			wantSource:  "env:OMP_MODEL",
+		},
+		{
+			name: "PI_SESSION_FILE containing .omp maps to omp case-insensitively",
+			env: map[string]string{
+				"PI_SESSION_FILE": `C:\Users\alice\.OMP\agent\sessions\proj\s.jsonl`,
+			},
+			chain:       []ProcessInfo{{PID: 10, PPID: 1, Name: "pwsh.exe"}},
+			wantDetect:  true,
+			wantHarness: "omp",
+			wantSource:  "env:PI_SESSION_FILE",
+		},
+		{
+			name: "PI_SESSION_FILE under .pi maps to pi",
+			env: map[string]string{
+				"PI_SESSION_FILE": `/home/alice/.pi/agent/sessions/proj/s.jsonl`,
+			},
+			chain:       []ProcessInfo{{PID: 10, PPID: 1, Name: "bash"}},
+			wantDetect:  true,
+			wantHarness: "pi",
+			wantSource:  "env:PI_SESSION_FILE",
+		},
+		{
+			name:        "PI_CODING_AGENT bool flag enabled maps to pi",
+			env:         map[string]string{"PI_CODING_AGENT": "1"},
+			chain:       []ProcessInfo{{PID: 10, PPID: 1, Name: "bash"}},
+			wantDetect:  true,
+			wantHarness: "pi",
+			wantSource:  "env:PI_CODING_AGENT",
+		},
+		{
+			name:       "PI_CODING_AGENT falsey flag ignored",
+			env:        map[string]string{"PI_CODING_AGENT": "false"},
+			chain:      []ProcessInfo{{PID: 10, PPID: 1, Name: "bash"}},
+			wantDetect: false,
+		},
+		{
+			name:        "PI_SESSION_ID maps to pi when PI_SESSION_FILE absent",
+			env:         map[string]string{"PI_SESSION_ID": "sess-123"},
+			chain:       []ProcessInfo{{PID: 10, PPID: 1, Name: "bash"}},
+			wantDetect:  true,
+			wantHarness: "pi",
+			wantSource:  "env:PI_SESSION_ID",
+		},
 	}
 
 	for _, tc := range tests {
@@ -568,4 +619,81 @@ func TestSecretEnvValueNeverLeaks(t *testing.T) {
 			t.Errorf("case %d: ModelSource %q should contain key/source only, not model value %q", i, res.ModelSource, res.Model)
 		}
 	}
+}
+
+func TestOmpAndPiEnvModelPairingAndThinkingSuffix(t *testing.T) {
+	t.Run("stripThinkingLevelSuffix strips only known levels", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"magpie/claude-opus-5-5:off", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:minimal", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:low", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:medium", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:high", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:xhigh", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:max", "magpie/claude-opus-5-5"},
+			{"magpie/claude-opus-5-5:HIGH", "magpie/claude-opus-5-5"},
+			{"openrouter/deepseek/deepseek-r1:free", "openrouter/deepseek/deepseek-r1:free"},
+			{"ollama/llama3:8b", "ollama/llama3:8b"},
+			{":high", ":high"},
+		}
+		for _, tc := range cases {
+			if got := stripThinkingLevelSuffix(tc.in); got != tc.want {
+				t.Errorf("stripThinkingLevelSuffix(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("omp with PI_PROVIDER and PI_MODEL", func(t *testing.T) {
+		res := Detect(Options{
+			LookupEnv: envMap(map[string]string{
+				"PI_PROVIDER": "magpie",
+				"PI_MODEL":    "claude-opus-5-5",
+			}),
+			ProcessChain: []ProcessInfo{{PID: 100, Name: "omp.exe"}},
+		})
+		if !res.Detected || res.Harness != "omp" || res.Model != "magpie/claude-opus-5-5" || res.ModelSource != "env:PI_MODEL" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("omp with bare deepseek PI_MODEL", func(t *testing.T) {
+		res := Detect(Options{
+			LookupEnv: envMap(map[string]string{
+				"PI_MODEL": "deepseek-v4-1-flash-1017",
+			}),
+			ProcessChain: []ProcessInfo{{PID: 100, Name: "omp.exe"}},
+		})
+		if !res.Detected || res.Harness != "omp" || res.Model != "deepseek/deepseek-v4-1-flash-1017" || res.ModelSource != "env:PI_MODEL" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("OMP_MODEL takes precedence over PI_MODEL and strips thinking suffix", func(t *testing.T) {
+		res := Detect(Options{
+			LookupEnv: envMap(map[string]string{
+				"OMP_PROVIDER": "magpie",
+				"OMP_MODEL":    "claude-opus-5-5:xhigh",
+				"PI_MODEL":     "deepseek-v4-1-flash-1017",
+			}),
+			ProcessChain: []ProcessInfo{{PID: 100, Name: "omp"}},
+		})
+		if !res.Detected || res.Harness != "omp" || res.Model != "magpie/claude-opus-5-5" || res.ModelSource != "env:OMP_MODEL" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+
+	t.Run("omp CLI --model strips thinking suffix", func(t *testing.T) {
+		res := Detect(Options{
+			LookupEnv: envMap(nil),
+			ProcessChain: []ProcessInfo{
+				{PID: 100, Name: "omp", Args: []string{"omp", "--model", "magpie/claude-opus-5-5:max"}},
+			},
+		})
+		if !res.Detected || res.Harness != "omp" || res.Model != "magpie/claude-opus-5-5" || res.ModelSource != "arg:--model" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
 }

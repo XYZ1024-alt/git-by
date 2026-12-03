@@ -31,6 +31,10 @@ var cliEnvRules = []envRule{
 	{key: "OPENCODE", harness: "opencode", isBoolFlag: true},
 	{key: "OPENCODE_SESSION_ID", harness: "opencode"},
 	{key: "OPENCODE_MODEL", harness: "opencode"},
+	{key: "OMP_MODEL", harness: "omp"},
+	{key: "PI_SESSION_FILE", harness: "pi"},
+	{key: "PI_SESSION_ID", harness: "pi"},
+	{key: "PI_CODING_AGENT", harness: "pi", isBoolFlag: true},
 	{key: "PI_MODEL", harness: "pi"},
 	{key: "AIDER_MODEL", harness: "aider"},
 }
@@ -48,7 +52,8 @@ var harnessModelEnvKeys = map[string][]string{
 	"codex":       {"CODEX_MODEL", "OPENAI_MODEL"},
 	"gemini-cli":  {"GEMINI_MODEL"},
 	"opencode":    {"OPENCODE_MODEL"},
-	"pi":          {"PI_MODEL"},
+	"omp":         {"OMP_MODEL", "PI_MODEL"},
+	"pi":          {"OMP_MODEL", "PI_MODEL"},
 	"aider":       {"AIDER_MODEL"},
 }
 
@@ -100,9 +105,10 @@ var cliScriptPathPatterns = []scriptPattern{
 	{substr: "/gemini-cli/", harness: "gemini-cli", label: "gemini"},
 	{substr: "/opencode/", harness: "opencode", label: "opencode"},
 	{substr: "/opencode-ai/", harness: "opencode", label: "opencode"},
+	{substr: "@oh-my-pi/", harness: "omp", label: "omp"},
+	{substr: "/oh-my-pi/", harness: "omp", label: "omp"},
 	{substr: "@mariozechner/pi-coding-agent", harness: "pi", label: "pi"},
 	{substr: "/pi-coding-agent/", harness: "pi", label: "pi"},
-	{substr: "/oh-my-pi/", harness: "omp", label: "omp"},
 	{substr: "/aider-chat/", harness: "aider", label: "aider"},
 	{substr: "/aider/", harness: "aider", label: "aider"},
 	{substr: "/block-goose/", harness: "goose", label: "goose"},
@@ -196,7 +202,22 @@ func Detect(opts Options) Result {
 			if !exists {
 				continue
 			}
-			if model, valid := sanitizeHarnessModel(harnessBase, val); valid {
+			var (
+				model string
+				valid bool
+			)
+			if harnessBase == "omp" || harnessBase == "pi" {
+				provider := resolveOmpOrPiEnvProvider(key, lookupEnv)
+				model, valid = sanitizeHarnessModelWithProvider(harnessBase, provider, val)
+			} else {
+				model, valid = sanitizeHarnessModel(harnessBase, val)
+			}
+			if valid {
+				if harnessBase == "omp" || harnessBase == "pi" {
+					if ver := resolveOmpOrPiVersion(harnessBase, homeDir, lookupEnv); ver != "" {
+						res.Harness = attachHarnessVersion(res.Harness, ver)
+					}
+				}
 				res.Model = model
 				res.ModelSource = "env:" + key
 				return res
@@ -207,6 +228,11 @@ func Detect(opts Options) Result {
 	// Step B: Nearest matched CLI ancestor's command-line arguments (-m / --model).
 	if matchedProc != nil && matchedIsCLI {
 		if model, src, ok := extractModelFromArgs(harnessBase, matchedProc.Args, matchedArgIndex); ok {
+			if harnessBase == "omp" || harnessBase == "pi" {
+				if ver := resolveOmpOrPiVersion(harnessBase, homeDir, lookupEnv); ver != "" {
+					res.Harness = attachHarnessVersion(res.Harness, ver)
+				}
+			}
 			res.Model = model
 			res.ModelSource = src
 			return res
@@ -237,17 +263,63 @@ func Detect(opts Options) Result {
 }
 
 func sanitizeHarnessModel(harnessBase, raw string) (string, bool) {
+	return sanitizeHarnessModelWithProvider(harnessBase, "", raw)
+}
+
+func sanitizeHarnessModelWithProvider(harnessBase, provider, raw string) (string, bool) {
 	if containsControlOrLineBreak(raw) {
 		return "", false
 	}
 	trimmed := strings.Trim(raw, " \t")
+	if harnessBase == "omp" || harnessBase == "pi" {
+		trimmed = stripThinkingLevelSuffix(trimmed)
+	}
 	if isGenericModelPlaceholder(trimmed) {
 		return "", false
 	}
 	if harnessBase == "claude-code" {
 		trimmed = mapClaudeModelAlias(trimmed)
 	}
+	if provider != "" {
+		return sanitizeModelWithProvider(provider, trimmed)
+	}
 	return sanitizeModel(trimmed)
+}
+
+func stripThinkingLevelSuffix(s string) string {
+	idx := strings.LastIndexByte(s, ':')
+	if idx <= 0 {
+		return s
+	}
+	switch strings.ToLower(s[idx+1:]) {
+	case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		return s[:idx]
+	default:
+		return s
+	}
+}
+
+func resolveOmpOrPiEnvProvider(modelKey string, lookupEnv func(string) (string, bool)) string {
+	keys := []string{"PI_PROVIDER", "OMP_PROVIDER"}
+	if modelKey == "OMP_MODEL" {
+		keys = []string{"OMP_PROVIDER", "PI_PROVIDER"}
+	}
+	for _, k := range keys {
+		if val, ok := lookupEnv(k); ok && strings.TrimSpace(val) != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func piSessionLooksLikeOmp(lookupEnv func(string) (string, bool)) bool {
+	if lookupEnv == nil {
+		return false
+	}
+	if sf, ok := lookupEnv("PI_SESSION_FILE"); ok {
+		return strings.Contains(strings.ToLower(strings.TrimSpace(sf)), ".omp")
+	}
+	return false
 }
 
 func mapClaudeModelAlias(raw string) string {
@@ -276,7 +348,11 @@ func matchEnvRules(rules []envRule, lookupEnv func(string) (string, bool)) (harn
 		if r.isBoolFlag && isFalseyEnvFlag(trimmed) {
 			continue
 		}
-		return r.harness, "env:" + r.key, true
+		harness = r.harness
+		if harness == "pi" && piSessionLooksLikeOmp(lookupEnv) {
+			harness = "omp"
+		}
+		return harness, "env:" + r.key, true
 	}
 	return "", "", false
 }

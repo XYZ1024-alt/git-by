@@ -29,6 +29,10 @@ func resolveStaticConfigModel(harnessBase, homeDir, repoRoot string, lookupEnv f
 		return resolveGeminiConfig(homeDir, repoRoot)
 	case "opencode":
 		return resolveOpenCodeConfig(homeDir, repoRoot, lookupEnv)
+	case "omp":
+		return resolveOmpConfig(homeDir, lookupEnv)
+	case "pi":
+		return resolvePiConfig(homeDir, lookupEnv)
 	case "aider":
 		return resolveAiderConfig(homeDir, repoRoot)
 	default:
@@ -187,6 +191,73 @@ func resolveOpenCodeConfig(homeDir, repoRoot string, lookupEnv func(string) (str
 	return "", "", false
 }
 
+func resolveOmpConfig(homeDir string, lookupEnv func(string) (string, bool)) (string, string, bool) {
+	agentDir, sourcePrefix := resolveOmpOrPiAgentDir("omp", homeDir, lookupEnv)
+	if agentDir == "" {
+		return "", "", false
+	}
+	cfgPath := filepath.Join(agentDir, "config.yml")
+	data, ok := readFileLimited(cfgPath, maxConfigFileBytes)
+	if !ok {
+		return "", "", false
+	}
+	rawModel, found := parseNestedYAMLKey(string(data), "modelRoles", "default")
+	if !found {
+		return "", "", false
+	}
+	if model, valid := sanitizeHarnessModel("omp", rawModel); valid {
+		return model, "config:" + sourcePrefix + "/config.yml", true
+	}
+	return "", "", false
+}
+
+func resolvePiConfig(homeDir string, lookupEnv func(string) (string, bool)) (string, string, bool) {
+	agentDir, sourcePrefix := resolveOmpOrPiAgentDir("pi", homeDir, lookupEnv)
+	if agentDir == "" {
+		return "", "", false
+	}
+
+	yamlPath := filepath.Join(agentDir, "config.yml")
+	if data, ok := readFileLimited(yamlPath, maxConfigFileBytes); ok {
+		if rawModel, found := parseNestedYAMLKey(string(data), "modelRoles", "default"); found {
+			if model, valid := sanitizeHarnessModel("pi", rawModel); valid {
+				return model, "config:" + sourcePrefix + "/config.yml", true
+			}
+		}
+	}
+
+	jsonPath := filepath.Join(agentDir, "settings.json")
+	if data, ok := readFileLimited(jsonPath, maxConfigFileBytes); ok {
+		type piSettings struct {
+			DefaultProvider string `json:"defaultProvider"`
+			DefaultModel    string `json:"defaultModel"`
+			Model           string `json:"model"`
+			ModelRoles      struct {
+				Default string `json:"default"`
+			} `json:"modelRoles"`
+		}
+		var cfg piSettings
+		if err := json.Unmarshal(data, &cfg); err == nil {
+			if cfg.ModelRoles.Default != "" {
+				if model, valid := sanitizeHarnessModel("pi", cfg.ModelRoles.Default); valid {
+					return model, "config:" + sourcePrefix + "/settings.json", true
+				}
+			}
+			if cfg.DefaultModel != "" {
+				if model, valid := sanitizeHarnessModelWithProvider("pi", cfg.DefaultProvider, cfg.DefaultModel); valid {
+					return model, "config:" + sourcePrefix + "/settings.json", true
+				}
+			}
+			if cfg.Model != "" {
+				if model, valid := sanitizeHarnessModelWithProvider("pi", cfg.DefaultProvider, cfg.Model); valid {
+					return model, "config:" + sourcePrefix + "/settings.json", true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
 func resolveAiderConfig(homeDir, repoRoot string) (string, string, bool) {
 	var candidates []configCandidate
 	if repoRoot != "" {
@@ -304,27 +375,83 @@ func parseTopLevelYAMLKey(content, targetKey string) (string, bool) {
 		if !strings.HasPrefix(rawLine, prefix) {
 			continue
 		}
-		rest := strings.TrimSpace(rawLine[len(prefix):])
-		if rest == "" {
-			return "", false
-		}
-		// Reject YAML multiline block scalars (|, >, |-, >-).
-		if rest[0] == '|' || rest[0] == '>' {
-			return "", false
-		}
-		if rest[0] == '"' {
-			return parseDoubleQuotedScalar(rest)
-		}
-		if rest[0] == '\'' {
-			return parseSingleQuotedScalar(rest, true)
-		}
-		// Unquoted YAML scalar: strip inline comment preceded by whitespace.
-		if idx := findInlineHashComment(rest); idx >= 0 {
-			rest = strings.TrimSpace(rest[:idx])
-		}
-		return rest, rest != ""
+		return parseYAMLScalarValue(rawLine[len(prefix):])
 	}
 	return "", false
+}
+
+// parseNestedYAMLKey extracts a second-level indented YAML scalar under a
+// top-level mapping section (e.g. `modelRoles:` -> `  default: ...`).
+func parseNestedYAMLKey(content, sectionKey, childKey string) (string, bool) {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	sectionPrefix := sectionKey + ":"
+	childPrefix := childKey + ":"
+	inSection := false
+	sectionIndent := -1
+
+	for _, rawLine := range lines {
+		trimmedAll := strings.TrimSpace(rawLine)
+		if trimmedAll == "" || strings.HasPrefix(trimmedAll, "#") {
+			continue
+		}
+		indent := 0
+		for indent < len(rawLine) && (rawLine[indent] == ' ' || rawLine[indent] == '\t') {
+			indent++
+		}
+		if indent == 0 {
+			if strings.HasPrefix(rawLine, sectionPrefix) {
+				rest := strings.TrimSpace(rawLine[len(sectionPrefix):])
+				if rest == "" || strings.HasPrefix(rest, "#") {
+					inSection = true
+					sectionIndent = -1
+					continue
+				}
+			}
+			inSection = false
+			sectionIndent = -1
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if sectionIndent < 0 {
+			sectionIndent = indent
+		}
+		if indent < sectionIndent {
+			sectionIndent = indent
+		}
+		if indent != sectionIndent {
+			continue
+		}
+		body := rawLine[indent:]
+		if !strings.HasPrefix(body, childPrefix) {
+			continue
+		}
+		return parseYAMLScalarValue(body[len(childPrefix):])
+	}
+	return "", false
+}
+
+func parseYAMLScalarValue(raw string) (string, bool) {
+	rest := strings.TrimSpace(raw)
+	if rest == "" {
+		return "", false
+	}
+	// Reject YAML multiline block scalars (|, >, |-, >-).
+	if rest[0] == '|' || rest[0] == '>' {
+		return "", false
+	}
+	if rest[0] == '"' {
+		return parseDoubleQuotedScalar(rest)
+	}
+	if rest[0] == '\'' {
+		return parseSingleQuotedScalar(rest, true)
+	}
+	// Unquoted YAML scalar: strip inline comment preceded by whitespace.
+	if idx := findInlineHashComment(rest); idx >= 0 {
+		rest = strings.TrimSpace(rest[:idx])
+	}
+	return rest, rest != ""
 }
 
 // parseDoubleQuotedScalar parses a single-line double-quoted string with

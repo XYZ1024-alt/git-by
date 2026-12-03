@@ -35,6 +35,8 @@ func resolveSessionModel(harnessBase, homeDir, repoRoot string, lookupEnv func(s
 		return resolveCodexSession(homeDir, lookupEnv)
 	case "opencode":
 		return resolveOpenCodeSession(homeDir, lookupEnv)
+	case "omp", "pi":
+		return resolveOmpOrPiSession(harnessBase, homeDir, lookupEnv)
 	default:
 		return sessionProbeResult{}, false
 	}
@@ -342,6 +344,238 @@ func parseOpenCodeJSONModel(data []byte) (model, version string, ok bool) {
 		}
 	}
 	return "", "", false
+}
+
+func resolveOmpOrPiAgentDir(harnessBase, homeDir string, lookupEnv func(string) (string, bool)) (dir, sourcePrefix string) {
+	switch harnessBase {
+	case "omp":
+		if envDir, ok := lookupEnv("OMP_CODING_AGENT_DIR"); ok && !containsControlOrLineBreak(envDir) && strings.TrimSpace(envDir) != "" {
+			return strings.TrimSpace(envDir), "$OMP_CODING_AGENT_DIR"
+		}
+		if homeDir != "" {
+			return filepath.Join(homeDir, ".omp", "agent"), "~/.omp/agent"
+		}
+	case "pi":
+		if envDir, ok := lookupEnv("PI_CODING_AGENT_DIR"); ok && !containsControlOrLineBreak(envDir) && strings.TrimSpace(envDir) != "" {
+			return strings.TrimSpace(envDir), "$PI_CODING_AGENT_DIR"
+		}
+		if homeDir != "" {
+			return filepath.Join(homeDir, ".pi", "agent"), "~/.pi/agent"
+		}
+	}
+	return "", ""
+}
+
+func resolveOmpOrPiSessionPaths(harnessBase, homeDir string, lookupEnv func(string) (string, bool)) (paths []string, source string) {
+	if rawFile, ok := lookupEnv("PI_SESSION_FILE"); ok && !containsControlOrLineBreak(rawFile) {
+		trimmed := strings.TrimSpace(rawFile)
+		if trimmed != "" && strings.HasSuffix(strings.ToLower(trimmed), ".jsonl") {
+			if st, err := os.Stat(trimmed); err == nil && st.Mode().IsRegular() {
+				return []string{trimmed}, "session:PI_SESSION_FILE"
+			}
+		}
+	}
+
+	sessionID, ok := lookupEnv("PI_SESSION_ID")
+	if !ok {
+		return nil, ""
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if !isSafeSessionToken(sessionID) {
+		return nil, ""
+	}
+
+	agentDir, _ := resolveOmpOrPiAgentDir(harnessBase, homeDir, lookupEnv)
+	if agentDir == "" {
+		return nil, ""
+	}
+
+	pattern := filepath.Join(agentDir, "sessions", "*", "*_"+sessionID+".jsonl")
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) == 0 {
+		return nil, ""
+	}
+
+	expectedSuffix := "_" + sessionID + ".jsonl"
+	filtered := make([]string, 0, len(matches))
+	for _, p := range matches {
+		if !strings.HasSuffix(filepath.Base(p), expectedSuffix) {
+			continue
+		}
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			filtered = append(filtered, p)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, ""
+	}
+	sort.Strings(filtered)
+	for i, j := 0, len(filtered)-1; i < j; i, j = i+1, j-1 {
+		filtered[i], filtered[j] = filtered[j], filtered[i]
+	}
+	return filtered, "session:PI_SESSION_ID"
+}
+
+func extractOmpRuntimeVersion(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var rt struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &rt); err != nil {
+		return ""
+	}
+	if ver, ok := sanitizeVersion(rt.Version); ok {
+		return ver
+	}
+	return ""
+}
+
+func scanOmpOrPiVersion(path string) string {
+	type runtimeLine struct {
+		Runtime json.RawMessage `json:"runtime"`
+	}
+	var found string
+	scanFileLinesReverse(path, []byte(`"runtime"`), func(line []byte) bool {
+		var rec runtimeLine
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return false
+		}
+		if ver := extractOmpRuntimeVersion(rec.Runtime); ver != "" {
+			found = ver
+			return true
+		}
+		return false
+	})
+	return found
+}
+
+func resolveOmpOrPiVersion(harnessBase, homeDir string, lookupEnv func(string) (string, bool)) string {
+	paths, _ := resolveOmpOrPiSessionPaths(harnessBase, homeDir, lookupEnv)
+	for _, path := range paths {
+		if ver := scanOmpOrPiVersion(path); ver != "" {
+			return ver
+		}
+	}
+	return ""
+}
+
+func resolveOmpOrPiSession(harnessBase, homeDir string, lookupEnv func(string) (string, bool)) (sessionProbeResult, bool) {
+	paths, source := resolveOmpOrPiSessionPaths(harnessBase, homeDir, lookupEnv)
+	if len(paths) == 0 {
+		return sessionProbeResult{}, false
+	}
+
+	type ompEntry struct {
+		Type     string          `json:"type"`
+		Model    string          `json:"model"`
+		ModelID  string          `json:"modelId"`
+		Provider string          `json:"provider"`
+		Role     string          `json:"role"`
+		Runtime  json.RawMessage `json:"runtime"`
+		Message  json.RawMessage `json:"message"`
+	}
+	type ompMessage struct {
+		Role     string `json:"role"`
+		Model    string `json:"model"`
+		Provider string `json:"provider"`
+	}
+
+	needle := []byte("model")
+	var fallbackVersion string
+	for _, path := range paths {
+		var out sessionProbeResult
+		scanFileLinesReverse(path, needle, func(line []byte) bool {
+			var entry ompEntry
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return false
+			}
+			if out.version == "" {
+				if ver := extractOmpRuntimeVersion(entry.Runtime); ver != "" {
+					out.version = ver
+				}
+			}
+
+			switch entry.Type {
+			case "model_change":
+				role := strings.ToLower(strings.TrimSpace(entry.Role))
+				if role != "" && role != "default" {
+					return false
+				}
+				rawModel := entry.Model
+				if rawModel == "" {
+					rawModel = entry.ModelID
+				}
+				if rawModel == "" {
+					return false
+				}
+				if model, valid := sanitizeHarnessModelWithProvider(harnessBase, entry.Provider, rawModel); valid {
+					out.model = model
+					out.source = source
+					return true
+				}
+			case "message":
+				if len(entry.Message) == 0 {
+					return false
+				}
+				var msg ompMessage
+				if err := json.Unmarshal(entry.Message, &msg); err != nil {
+					return false
+				}
+				if !strings.EqualFold(strings.TrimSpace(msg.Role), "assistant") || msg.Model == "" {
+					return false
+				}
+				prov := msg.Provider
+				if prov == "" {
+					prov = entry.Provider
+				}
+				if model, valid := sanitizeHarnessModelWithProvider(harnessBase, prov, msg.Model); valid {
+					out.model = model
+					out.source = source
+					return true
+				}
+			case "assistant":
+				rawModel := entry.Model
+				prov := entry.Provider
+				if len(entry.Message) > 0 {
+					var msg ompMessage
+					if err := json.Unmarshal(entry.Message, &msg); err == nil {
+						if msg.Model != "" {
+							rawModel = msg.Model
+						}
+						if msg.Provider != "" {
+							prov = msg.Provider
+						}
+					}
+				}
+				if rawModel == "" {
+					return false
+				}
+				if model, valid := sanitizeHarnessModelWithProvider(harnessBase, prov, rawModel); valid {
+					out.model = model
+					out.source = source
+					return true
+				}
+			}
+			return false
+		})
+
+		if out.version == "" {
+			out.version = scanOmpOrPiVersion(path)
+		}
+		if out.model != "" {
+			return out, true
+		}
+		if out.version != "" && fallbackVersion == "" {
+			fallbackVersion = out.version
+		}
+	}
+
+	if fallbackVersion != "" {
+		return sessionProbeResult{version: fallbackVersion}, true
+	}
+	return sessionProbeResult{}, false
 }
 
 func resolveCodexHome(homeDir string, lookupEnv func(string) (string, bool)) string {
