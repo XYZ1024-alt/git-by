@@ -257,7 +257,7 @@ func TestCheckCommitCompliance_Policies(t *testing.T) {
 		RequireReviewer:     true,
 		AllowedProviders:    []string{"anthropic", "openai"},
 		AllowedModels:       []string{"anthropic/claude-sonnet-4", "o3"},
-		AllowedHarnesses:    []string{"antigravity"},
+		AllowedHarnesses:    []string{"antigravity-cli"},
 		RequiredTools:       []string{"go-test"},
 	})
 	if len(vsGoodPolicy) != 0 {

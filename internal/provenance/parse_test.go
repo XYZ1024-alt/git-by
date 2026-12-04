@@ -529,12 +529,12 @@ func TestParseCommitAttribution_HarnessOnly(t *testing.T) {
 	})
 
 	t.Run("case a: normalized alias and custom harness with version", func(t *testing.T) {
-		body := "Assisted-by: antigravity\nX-Agent-Harness: agy@2.0.0\n"
-		attr := provenance.ParseCommitAttribution("Alice by antigravity", body)
+		body := "Assisted-by: agy\nX-Agent-Harness: antigravity-cli@1.5.21\n"
+		attr := provenance.ParseCommitAttribution("Alice by agy", body)
 		if !attr.IsAI || attr.PrimaryModel != "" || len(attr.Metadata.Implementers) != 0 {
 			t.Fatalf("unexpected attribution: %+v", attr)
 		}
-		if len(attr.AssistedBy) != 1 || attr.AssistedBy[0].Harness != "antigravity" || attr.AssistedBy[0].Model != "" {
+		if len(attr.AssistedBy) != 1 || attr.AssistedBy[0].Harness != "agy" || attr.AssistedBy[0].Model != "" {
 			t.Errorf("AssistedBy = %+v", attr.AssistedBy)
 		}
 

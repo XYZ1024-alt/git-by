@@ -155,12 +155,12 @@ func TestPrimaryModelAndFormatAuthorName(t *testing.T) {
 		{
 			name: "harness only alias with version and empty base author",
 			meta: provenance.Metadata{
-				Harness: "agy@2.0.0",
+				Harness: "antigravity-cli@1.5.21",
 			},
 			baseAuthor: "   ",
 			wantFull:   "",
 			wantShort:  "",
-			wantAuthor: "by antigravity",
+			wantAuthor: "by agy",
 		},
 		{
 			name: "invalid harness token leaves author unchanged",
@@ -402,13 +402,13 @@ func TestTrailersStrictOrderAndDenoising(t *testing.T) {
 
 	t.Run("harness only with alias version and tools", func(t *testing.T) {
 		meta := provenance.Metadata{
-			Harness: "agy@2.0.0",
+			Harness: "antigravity-cli@1.5.21",
 			Tools:   []string{"go-test", "golangci-lint"},
 		}
 		got := meta.Trailers()
 		want := []string{
-			"Assisted-by: antigravity [go-test] [golangci-lint]",
-			"X-Agent-Harness: agy@2.0.0",
+			"Assisted-by: agy [go-test] [golangci-lint]",
+			"X-Agent-Harness: antigravity-cli@1.5.21",
 		}
 		assertTrailerLines(t, got, want)
 	})

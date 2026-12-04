@@ -371,3 +371,64 @@ func TestShimModePrefixUserIdentityOverrides(t *testing.T) {
 		t.Fatalf("foreign amend via -c user.* altered Alice's author: got %q, want %q", ident4, want4)
 	}
 }
+
+func TestShimModeAgyAndAntigravityTranscriptProvenance(t *testing.T) {
+	env := newTestRepo(t)
+	repo := env.repoDir
+
+	// 1. agy CLI commit resolves model from exact transcript.jsonl and emits agy:<short-model>.
+	agyConvID := "12345678-1234-4321-abcd-1234567890ab"
+	agyAppDir := filepath.Join(env.homeDir, ".gemini", "antigravity-cli")
+	env.writeFile(agyAppDir, filepath.Join("brain", agyConvID, ".system_generated", "logs", "transcript.jsonl"),
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high"}`+"\n")
+
+	env.writeFile(repo, "agy.txt", "agy\n")
+	env.mustGit(repo, nil, "add", "agy.txt")
+	code, _, errOut := env.runShim(repo, map[string]string{
+		"ANTIGRAVITY_AGENT":           "1",
+		"ANTIGRAVITY_APP_DATA_DIR":    agyAppDir,
+		"ANTIGRAVITY_CONVERSATION_ID": agyConvID,
+	}, nil, nil, "commit", "-m", "feat: commit from agy cli")
+	if code != 0 {
+		t.Fatalf("agy shim commit failed: code=%d err=%s", code, errOut)
+	}
+	agyShow := env.mustGit(repo, nil, "log", "-1", "--format=%an%n%B")
+	for _, want := range []string{
+		"Alice Lovelace by gemini-4-carbon-high",
+		"Assisted-by: agy:gemini-4-carbon-high",
+		"X-Agent-Implementer: google/gemini-4-carbon-high",
+		"X-Agent-Harness: agy",
+	} {
+		if !strings.Contains(agyShow, want) {
+			t.Fatalf("agy commit missing %q in:\n%s", want, agyShow)
+		}
+	}
+
+	// 2. Antigravity desktop/IDE commit resolves model separately under antigravity:<short-model>.
+	ideConvID := "87654321-4321-1234-dcba-ba0987654321"
+	ideAppDir := filepath.Join(env.homeDir, ".gemini", "antigravity")
+	env.writeFile(ideAppDir, filepath.Join("brain", ideConvID, ".system_generated", "logs", "transcript.jsonl"),
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"claude-opus-5-5-high"}`+"\n")
+
+	env.writeFile(repo, "ide.txt", "ide\n")
+	env.mustGit(repo, nil, "add", "ide.txt")
+	code, _, errOut = env.runShim(repo, map[string]string{
+		"ANTIGRAVITY_AGENT":           "1",
+		"ANTIGRAVITY_APP_DATA_DIR":    ideAppDir,
+		"ANTIGRAVITY_CONVERSATION_ID": ideConvID,
+	}, nil, nil, "commit", "-m", "feat: commit from antigravity app")
+	if code != 0 {
+		t.Fatalf("antigravity shim commit failed: code=%d err=%s", code, errOut)
+	}
+	ideShow := env.mustGit(repo, nil, "log", "-1", "--format=%an%n%B")
+	for _, want := range []string{
+		"Alice Lovelace by claude-opus-5-5-high",
+		"Assisted-by: antigravity:claude-opus-5-5-high",
+		"X-Agent-Implementer: anthropic/claude-opus-5-5-high",
+		"X-Agent-Harness: antigravity",
+	} {
+		if !strings.Contains(ideShow, want) {
+			t.Fatalf("antigravity commit missing %q in:\n%s", want, ideShow)
+		}
+	}
+}

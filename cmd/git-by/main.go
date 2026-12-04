@@ -14,7 +14,7 @@ import (
 	"github.com/XYZ1024-alt/git-by/internal/shim"
 )
 
-var version = "1.0.2"
+var version = "1.0.3"
 
 func main() {
 	exePath, _ := os.Executable()

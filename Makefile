@@ -1,7 +1,7 @@
 GO       ?= go
 BINARY   := git-by
 BINDIR   := bin
-VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "1.0.2")
+VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "1.0.3")
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
 .PHONY: all build install test vet clean

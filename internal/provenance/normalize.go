@@ -7,8 +7,10 @@ import (
 )
 
 var harnessAliases = map[string]string{
-	"agy":                           "antigravity",
+	"agy":                           "agy",
+	"antigravity-cli":               "agy",
 	"antigravity":                   "antigravity",
+	"antigravity-ide":               "antigravity",
 	"pi":                            "pi",
 	"pi-agent":                      "pi",
 	"pi_agent":                      "pi",
@@ -223,7 +225,7 @@ func canonicalProviderAlias(provider string) string {
 		return "xai"
 	case "claude":
 		return "anthropic"
-	case "google-genai", "google-ai":
+	case "google-genai", "google-ai", "gemini":
 		return "google"
 	default:
 		return strings.ToLower(strings.TrimSpace(provider))

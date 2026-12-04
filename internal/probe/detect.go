@@ -39,6 +39,11 @@ var cliEnvRules = []envRule{
 	{key: "AIDER_MODEL", harness: "aider"},
 }
 
+var antigravityEnvRules = []envRule{
+	{key: "ANTIGRAVITY_AGENT", harness: "antigravity", isBoolFlag: true},
+	{key: "ANTIGRAVITY_CONVERSATION_ID", harness: "antigravity"},
+}
+
 var guiIDEEnvRules = []envRule{
 	{key: "ANTIGRAVITY_AGENT", harness: "antigravity", isBoolFlag: true},
 	{key: "ANTIGRAVITY_CONVERSATION_ID", harness: "antigravity"},
@@ -58,6 +63,8 @@ var harnessModelEnvKeys = map[string][]string{
 }
 
 var cliBinaryToHarness = map[string]string{
+	"agy":             "agy",
+	"antigravity-cli": "agy",
 	"claude":          "claude-code",
 	"claude-code":     "claude-code",
 	"codex":           "codex",
@@ -178,6 +185,12 @@ func Detect(opts Options) Result {
 			res.Detected = true
 			res.Harness = provenance.NormalizeHarness(harness)
 			res.HarnessSource = source
+		} else if antigravityEnvLooksLikeCLI(lookupEnv) {
+			if _, source, ok := matchEnvRules(antigravityEnvRules, lookupEnv); ok {
+				res.Detected = true
+				res.Harness = "agy"
+				res.HarnessSource = source
+			}
 		} else if !shouldSuppressGUIEnv(chain) {
 			if harness, source, ok := matchEnvRules(guiIDEEnvRules, lookupEnv); ok {
 				res.Detected = true
@@ -331,6 +344,21 @@ func piSessionLooksLikeOmp(lookupEnv func(string) (string, bool)) bool {
 	return false
 }
 
+func antigravityEnvLooksLikeCLI(lookupEnv func(string) (string, bool)) bool {
+	if lookupEnv == nil {
+		return false
+	}
+	appDir, ok := lookupEnv("ANTIGRAVITY_APP_DATA_DIR")
+	if !ok || containsControlOrLineBreak(appDir) {
+		return false
+	}
+	norm := strings.TrimRight(normalizeSlashPathLower(appDir), "/")
+	if norm == "" {
+		return false
+	}
+	return pathBaseCrossPlatform(norm) == "antigravity-cli" || strings.Contains(norm, "/antigravity-cli/")
+}
+
 func mapClaudeModelAlias(raw string) string {
 	switch strings.ToLower(strings.Trim(raw, " \t")) {
 	case "opus":
@@ -444,6 +472,16 @@ func matchProcess(p ProcessInfo) (procMatch, bool) {
 				scriptArgIndex: argIdx,
 			}, true
 		}
+	}
+
+	// 2.5. Antigravity CLI helper/daemon binaries living under antigravity-cli/
+	// must map to CLI harness "agy" before generic "antigravity" substring checks.
+	if exeNorm := normalizeSlashPathLower(p.Exe); strings.Contains(exeNorm, "/antigravity-cli/") {
+		return procMatch{
+			harness: "agy",
+			source:  "process:" + safeProcessLabel(p, "agy"),
+			isCLI:   true,
+		}, true
 	}
 
 	// 3. AI-native IDE match (binary name, helper, server, or .app bundle).

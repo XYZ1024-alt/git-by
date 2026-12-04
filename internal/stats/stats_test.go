@@ -810,7 +810,7 @@ func TestCollect_HarnessOnlyCommits(t *testing.T) {
 	// 3. Harness-only commit with alias + version + tools (+4/-0)
 	writeTestFile(t, filepath.Join(repoDir, "agy.go"), []byte("package app\n\nfunc agyEdit() {\n}\n"))
 	commitWithEnv(t, repoDir, "Alice by antigravity", "2026-04-03T10:00:00Z",
-		"feat: antigravity edit\n\nAssisted-by: antigravity [go-test]\nX-Agent-Harness: agy@2.0.0")
+		"feat: antigravity edit\n\nAssisted-by: antigravity [go-test]\nX-Agent-Harness: antigravity-ide@2.0.0")
 
 	// 4. Standalone Assisted-by known harness without X-Agent-Harness (+1/-0)
 	writeTestFile(t, filepath.Join(repoDir, "standalone.txt"), []byte("solo\n"))
@@ -834,7 +834,7 @@ func TestCollect_HarnessOnlyCommits(t *testing.T) {
 	}
 	wantHarnesses := []ModelCount{
 		{Model: "cursor", Commits: 2, Percent: 66.67, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
-		{Model: "agy@2.0.0", Commits: 1, Percent: 33.33, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
+		{Model: "antigravity-ide@2.0.0", Commits: 1, Percent: 33.33, Additions: 4, Deletions: 0, Lines: 4, LinesPercent: 50},
 	}
 	if len(rep.Harnesses) != len(wantHarnesses) {
 		t.Fatalf("Harnesses = %+v, want %+v", rep.Harnesses, wantHarnesses)
@@ -848,7 +848,7 @@ func TestCollect_HarnessOnlyCommits(t *testing.T) {
 		t.Errorf("Tools = %+v, want [{go-test 1 ...}]", rep.Tools)
 	}
 
-	// Normalized stats canonicalizes agy@2.0.0 -> antigravity while keeping Implementers empty.
+	// Normalized stats canonicalizes antigravity-ide@2.0.0 -> antigravity while keeping Implementers empty.
 	normRep, err := Collect(repoDir, Options{Normalize: true})
 	if err != nil {
 		t.Fatalf("Collect(Normalize=true) failed: %v", err)

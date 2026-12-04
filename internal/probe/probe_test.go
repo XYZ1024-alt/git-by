@@ -311,6 +311,24 @@ func TestDetectInnermostAgentWins(t *testing.T) {
 		}
 	})
 
+	t.Run("agy CLI inside Antigravity IDE wins as agy with --model", func(t *testing.T) {
+		res := Detect(Options{
+			LookupEnv: envMap(map[string]string{
+				"ANTIGRAVITY_AGENT": "1",
+			}),
+			ProcessChain: []ProcessInfo{
+				{PID: 500, PPID: 400, StartTimeUnixNano: now, Name: "pwsh.exe"},
+				{PID: 400, PPID: 300, StartTimeUnixNano: now - int64(time.Second), Name: "agy.exe", Args: []string{`C:\Users\u\AppData\Local\agy\bin\agy.exe`, "--model", "gemini-4-neon-xhigh"}},
+				{PID: 300, PPID: 200, StartTimeUnixNano: now - int64(2*time.Second), Name: "pwsh.exe"},
+				{PID: 200, PPID: 100, StartTimeUnixNano: now - int64(3*time.Second), Name: "language_server.exe", Exe: `C:\Users\u\AppData\Local\Programs\Antigravity\resources\bin\language_server.exe`},
+				{PID: 100, PPID: 1, StartTimeUnixNano: now - int64(4*time.Second), Name: "Antigravity.exe"},
+			},
+		})
+		if !res.Detected || res.Harness != "agy" || res.HarnessSource != "process:agy" || res.Model != "google/gemini-4-neon-xhigh" || res.ModelSource != "arg:--model" {
+			t.Fatalf("unexpected agy inside Antigravity IDE result: %+v", res)
+		}
+	})
+
 	t.Run("node gemini-cli inside Cursor wins over Cursor", func(t *testing.T) {
 		res := Detect(Options{
 			LookupEnv: envMap(map[string]string{"CURSOR_TRACE_ID": "trace-xyz"}),
@@ -356,6 +374,8 @@ func TestDetectProcessFingerprintsTable(t *testing.T) {
 		wantHarness string
 	}{
 		// CLI agents (direct binary)
+		{name: "agy binary", proc: ProcessInfo{PID: 10, Name: "agy.exe"}, wantDetect: true, wantHarness: "agy"},
+		{name: "antigravity-cli helper under .gemini/antigravity-cli", proc: ProcessInfo{PID: 10, Name: "language_server", Exe: "/home/u/.gemini/antigravity-cli/bin/language_server"}, wantDetect: true, wantHarness: "agy"},
 		{name: "claude binary", proc: ProcessInfo{PID: 10, Name: "claude"}, wantDetect: true, wantHarness: "claude-code"},
 		{name: "codex binary", proc: ProcessInfo{PID: 10, Name: "codex.exe"}, wantDetect: true, wantHarness: "codex"},
 		{name: "gemini binary", proc: ProcessInfo{PID: 10, Name: "gemini"}, wantDetect: true, wantHarness: "gemini-cli"},
@@ -480,6 +500,20 @@ func TestDetectEnvAndMultiplexerDetainting(t *testing.T) {
 			wantDetect:  true,
 			wantHarness: "codex",
 			wantSource:  "env:CODEX_SANDBOX",
+		},
+		{
+			name: "agy CLI env via ANTIGRAVITY_APP_DATA_DIR works even inside detached tmux",
+			env: map[string]string{
+				"ANTIGRAVITY_AGENT":        "1",
+				"ANTIGRAVITY_APP_DATA_DIR": "/home/alice/.gemini/antigravity-cli",
+			},
+			chain: []ProcessInfo{
+				{PID: 200, PPID: 100, Name: "bash"},
+				{PID: 100, PPID: 1, Name: "tmux"},
+			},
+			wantDetect:  true,
+			wantHarness: "agy",
+			wantSource:  "env:ANTIGRAVITY_AGENT",
 		},
 		{
 			name: "GUI IDE env works when no multiplexer daemon present",

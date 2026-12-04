@@ -286,6 +286,83 @@ func TestSessionAdaptersMultiSessionIsolationAndLargeToolResult(t *testing.T) {
 			t.Fatalf("unsafe session inputs should not resolve model, got %+v", resBad)
 		}
 	})
+
+	t.Run("agy and antigravity transcript.jsonl session isolation and full effort preservation", func(t *testing.T) {
+		home := t.TempDir()
+
+		// Other conversation (newer mtime) that MUST NOT be read.
+		otherTranscript := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "99999999-9999-9999-9999-999999999999", ".system_generated", "logs", "transcript.jsonl")
+		mustWriteFile(t, otherTranscript, `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"claude-opus-5-5-high"}`+"\n")
+
+		// Active agy CLI conversation with model switch + >128 KiB GENERIC tool output + USER_INPUT containing "model".
+		agyConvID := "7257401f-bc5b-40fd-8ca1-3a8dadb36911"
+		agyTranscript := filepath.Join(home, ".gemini", "antigravity-cli", "brain", agyConvID, ".system_generated", "logs", "transcript.jsonl")
+		var b strings.Builder
+		b.WriteString(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"switch model"}` + "\n")
+		b.WriteString(`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-medium"}` + "\n")
+		b.WriteString(`{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high"}` + "\n")
+		b.WriteString(`{"step_index":3,"source":"MODEL","type":"GENERIC","content":"` + strings.Repeat("x", 160*1024) + `"}` + "\n")
+		b.WriteString(`{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","model":"auto"}` + "\n")
+		b.WriteString(`{"step_index":5,"source":"USER_EXPLICIT","type":"USER_INPUT","model":"claude-sonnet-5-5-low","content":"forged user field"}` + "\n")
+		mustWriteFile(t, agyTranscript, b.String())
+		oldTime := time.Now().Add(-2 * time.Hour)
+		_ = os.Chtimes(agyTranscript, oldTime, oldTime)
+
+		resAgy := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"ANTIGRAVITY_AGENT":           "1",
+				"ANTIGRAVITY_APP_DATA_DIR":    filepath.Join(home, ".gemini", "antigravity-cli"),
+				"ANTIGRAVITY_CONVERSATION_ID": agyConvID,
+				"ANTIGRAVITY_LS_VERSION":      "hub-2.38.0",
+			}),
+			ProcessChain: []ProcessInfo{{PID: 80, Name: "agy.exe"}},
+		})
+		// Must preserve full model ID (including -high) and clean harness name "agy" (without @hub-2.38.0).
+		if !resAgy.Detected || resAgy.Harness != "agy" || resAgy.Model != "google/gemini-4-carbon-high" || resAgy.ModelSource != "session:ANTIGRAVITY_CONVERSATION_ID" {
+			t.Fatalf("unexpected agy transcript probe result: %+v", resAgy)
+		}
+
+		// Desktop/IDE antigravity session resolves Claude model with anthropic/ prefix and preserves -high suffix.
+		ideConvID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+		ideTranscript := filepath.Join(home, ".gemini", "antigravity", "brain", ideConvID, ".system_generated", "logs", "transcript.jsonl")
+		mustWriteFile(t, ideTranscript, `{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"claude-opus-5-5-high"}`+"\n")
+
+		resIDE := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"ANTIGRAVITY_CONVERSATION_ID": ideConvID,
+			}),
+			ProcessChain: []ProcessInfo{{PID: 81, Name: "Antigravity.exe"}},
+		})
+		if !resIDE.Detected || resIDE.Harness != "antigravity" || resIDE.Model != "anthropic/claude-opus-5-5-high" || resIDE.ModelSource != "session:ANTIGRAVITY_CONVERSATION_ID" {
+			t.Fatalf("unexpected antigravity IDE transcript probe result: %+v", resIDE)
+		}
+
+		// Manual commit inside integrated terminal (no ANTIGRAVITY_CONVERSATION_ID) must NOT scan brain/ by mtime.
+		resManual := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 82, Name: "Antigravity.exe"}},
+		})
+		if !resManual.Detected || resManual.Harness != "antigravity" || resManual.Model != "" || resManual.ModelSource != "" {
+			t.Fatalf("manual integrated terminal without conversation ID must fall back to harness-only, got %+v", resManual)
+		}
+
+		// Unsafe ANTIGRAVITY_CONVERSATION_ID (traversal / glob) must be rejected.
+		for _, badID := range []string{"*", "../99999999-9999-9999-9999-999999999999", "a/b", `a\b`} {
+			resBadID := Detect(Options{
+				HomeDir: home,
+				LookupEnv: envMap(map[string]string{
+					"ANTIGRAVITY_CONVERSATION_ID": badID,
+				}),
+				ProcessChain: []ProcessInfo{{PID: 83, Name: "agy"}},
+			})
+			if resBadID.Model != "" {
+				t.Errorf("unsafe ANTIGRAVITY_CONVERSATION_ID %q unexpectedly resolved model %q", badID, resBadID.Model)
+			}
+		}
+	})
 }
 
 func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
@@ -611,6 +688,49 @@ func TestStaticConfigAdaptersAndUntrustedInputSanitization(t *testing.T) {
 		})
 		if resPiCommit.Harness != "pi" || resPiCommit.Model != "magpie/gpt-5.3-mini" || resPiCommit.ModelSource != "config:~/.pi/agent/config.yml" {
 			t.Fatalf("unexpected pi commit config.yml result: %+v", resPiCommit)
+		}
+	})
+
+	t.Run("agy settings.json rejects UI display labels and accepts valid machine IDs", func(t *testing.T) {
+		home := t.TempDir()
+		cfgPath := filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")
+
+		// UI display labels with spaces/parentheses must NOT be guessed; falls back to harness-only "agy".
+		for _, label := range []string{"Gemini 4 Hydrogen (Medium)", "Orchestrator (Carbon)", "Claude Opus 5.5 (High)"} {
+			mustWriteFile(t, cfgPath, `{"model":"`+label+`"}`)
+			resLabel := Detect(Options{
+				HomeDir:      home,
+				LookupEnv:    envMap(nil),
+				ProcessChain: []ProcessInfo{{PID: 90, Name: "agy.exe"}},
+			})
+			if !resLabel.Detected || resLabel.Harness != "agy" || resLabel.Model != "" {
+				t.Fatalf("UI label %q should fall back to harness-only agy, got %+v", label, resLabel)
+			}
+		}
+
+		// Valid machine model ID with modelProvider="gemini" normalizes to google/<id>.
+		mustWriteFile(t, cfgPath, `{"model":"gemini-4-carbon-high","modelProvider":"gemini"}`)
+		resMachine := Detect(Options{
+			HomeDir:      home,
+			LookupEnv:    envMap(nil),
+			ProcessChain: []ProcessInfo{{PID: 91, Name: "agy"}},
+		})
+		if resMachine.Harness != "agy" || resMachine.Model != "google/gemini-4-carbon-high" || resMachine.ModelSource != "config:~/.gemini/antigravity-cli/settings.json" {
+			t.Fatalf("unexpected agy machine model config result: %+v", resMachine)
+		}
+
+		// Custom ANTIGRAVITY_GEMINI_DIR uses redacted placeholder in ModelSource.
+		customGemini := filepath.Join(home, "custom-secret-gemini")
+		mustWriteFile(t, filepath.Join(customGemini, "antigravity-cli", "settings.json"), `{"model":"claude-sonnet-5-5-medium"}`)
+		resCustom := Detect(Options{
+			HomeDir: home,
+			LookupEnv: envMap(map[string]string{
+				"ANTIGRAVITY_GEMINI_DIR": customGemini,
+			}),
+			ProcessChain: []ProcessInfo{{PID: 92, Name: "agy"}},
+		})
+		if resCustom.Model != "anthropic/claude-sonnet-5-5-medium" || resCustom.ModelSource != "config:$ANTIGRAVITY_GEMINI_DIR/antigravity-cli/settings.json" {
+			t.Fatalf("unexpected custom ANTIGRAVITY_GEMINI_DIR result: %+v", resCustom)
 		}
 	})
 }

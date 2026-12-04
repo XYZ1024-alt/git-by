@@ -21,6 +21,8 @@ type configCandidate struct {
 // untrusted-input sanitization.
 func resolveStaticConfigModel(harnessBase, homeDir, repoRoot, cliSubcommand string, lookupEnv func(string) (string, bool)) (model, source string, ok bool) {
 	switch harnessBase {
+	case "agy":
+		return resolveAgyConfig(homeDir, lookupEnv)
 	case "claude-code":
 		return resolveClaudeConfig(homeDir, repoRoot)
 	case "codex":
@@ -38,6 +40,45 @@ func resolveStaticConfigModel(harnessBase, homeDir, repoRoot, cliSubcommand stri
 	default:
 		return "", "", false
 	}
+}
+
+func resolveAgyConfig(homeDir string, lookupEnv func(string) (string, bool)) (string, string, bool) {
+	var cfgPath, source string
+	if lookupEnv != nil {
+		if envGemini, exists := lookupEnv("ANTIGRAVITY_GEMINI_DIR"); exists && !containsControlOrLineBreak(envGemini) && strings.TrimSpace(envGemini) != "" {
+			cfgPath = filepath.Join(strings.TrimSpace(envGemini), "antigravity-cli", "settings.json")
+			source = "config:$ANTIGRAVITY_GEMINI_DIR/antigravity-cli/settings.json"
+		}
+	}
+	if cfgPath == "" {
+		if homeDir == "" {
+			return "", "", false
+		}
+		cfgPath = filepath.Join(homeDir, ".gemini", "antigravity-cli", "settings.json")
+		source = "config:~/.gemini/antigravity-cli/settings.json"
+	}
+
+	data, ok := readFileLimited(cfgPath, maxConfigFileBytes)
+	if !ok {
+		return "", "", false
+	}
+
+	type agySettings struct {
+		Model         string `json:"model"`
+		ModelProvider string `json:"modelProvider"`
+	}
+	var cfg agySettings
+	if err := json.Unmarshal(data, &cfg); err != nil || strings.TrimSpace(cfg.Model) == "" {
+		return "", "", false
+	}
+
+	// Only accept valid machine model tokens; human-readable UI labels stored by
+	// `/model` (e.g. "Gemini 4 Hydrogen (Medium)", "Orchestrator (Carbon)") contain
+	// spaces/parentheses and are intentionally rejected rather than guessed.
+	if model, valid := sanitizeHarnessModelWithProvider("agy", cfg.ModelProvider, cfg.Model); valid {
+		return model, source, true
+	}
+	return "", "", false
 }
 
 func resolveClaudeConfig(homeDir, repoRoot string) (string, string, bool) {

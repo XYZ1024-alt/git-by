@@ -161,13 +161,14 @@ When `shims/git` intercepts `git commit` (or a non-`!` Git alias expanding to `c
 4. **Active harness `*_MODEL` environment variables** — scoped strictly to the detected harness (`ANTHROPIC_MODEL` / `CLAUDE_MODEL` for `claude-code`, `CODEX_MODEL` / `OPENAI_MODEL` for `codex`, `GEMINI_MODEL` for `gemini-cli`, `OPENCODE_MODEL` for `opencode`, `PI_MODEL` for `pi`, `AIDER_MODEL` for `aider`).
 5. **Nearest ancestor CLI `--model` / `-m` flag** — extracted zero-CGO from the matched agent's OS process command line.
 6. **Exact `SESSION_ID` / `THREAD_ID` reverse-window tail lookup** — reads up to `4 MiB` backwards in `64 KiB` chunks only when an exact unique session key is present:
+   - `agy` / `antigravity` (`ANTIGRAVITY_CONVERSATION_ID`): `<appDataDir>/brain/<uuid>/.system_generated/logs/transcript.jsonl` (latest `PLANNER_RESPONSE` `model` with full reasoning effort suffix preserved).
    - `claude-code` (`CLAUDE_CODE_SESSION_ID`): `~/.claude/projects/*/<uuid>.jsonl` (latest `assistant` `message.model`).
    - `codex` (`CODEX_THREAD_ID`): `$CODEX_HOME/sessions/*/*/*/rollout-*-<uuid>.jsonl` (latest `turn_context.payload.model`).
    - `opencode` (`OPENCODE_SESSION_ID`): pure-JSON session metadata (silently skips SQLite `opencode.db` to stay zero-dependency).
    - `omp` / `pi` (`PI_SESSION_FILE` / `PI_SESSION_ID`): reverse-scans the exact session `.jsonl` for the active model and `runtime.version`.
    - **Strict multi-session isolation:** when no unique session ID is available, `git-by` **never** guesses by scanning directories by `mtime`, eliminating cross-tab contamination.
-7. **Sanitized public static config fallback** — bounded to `64 KiB` (repo-local before user-global: `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude/settings.json`, `$CODEX_HOME/config.toml` / `~/.codex/config.toml`, `.gemini/settings.json`, `opencode.json`, `~/.omp/agent/config.yml` — prioritizing `modelRoles.commit` → `smol` → `default` for `omp commit`, `~/.pi/agent/config.yml` / `settings.json`, `.aider.conf.yml`). Every untrusted value must pass the strict token allowlist (`[A-Za-z0-9._:+/@-]`, max `128` bytes, rejecting whitespace, `\r`/`\n`, `<>`, and control characters) or it is dropped to prevent Author/Trailer injection from untrusted cloned repos.
-8. **Harness-only fallback** — when an agent/IDE (such as Antigravity, Cursor, or Windsurf) exposes no dynamic model ID, `git-by` emits `Author: <Name> by <harness>`, `Assisted-by: <harness>`, and `X-Agent-Harness: <harness>` without fabricating `X-Agent-Implementer`.
+7. **Sanitized public static config fallback** — bounded to `64 KiB` (repo-local before user-global: `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude/settings.json`, `$CODEX_HOME/config.toml` / `~/.codex/config.toml`, `.gemini/settings.json`, `~/.gemini/antigravity-cli/settings.json`, `opencode.json`, `~/.omp/agent/config.yml` — prioritizing `modelRoles.commit` → `smol` → `default` for `omp commit`, `~/.pi/agent/config.yml` / `settings.json`, `.aider.conf.yml`). Every untrusted value must pass the strict token allowlist (`[A-Za-z0-9._:+/@-]`, max `128` bytes, rejecting whitespace, `\r`/`\n`, `<>`, and control characters) or it is dropped to prevent Author/Trailer injection from untrusted cloned repos.
+8. **Harness-only fallback** — when an agent/IDE (such as Cursor, Windsurf, or an integrated terminal without an active conversation ID) exposes no dynamic model ID, `git-by` emits `Author: <Name> by <harness>`, `Assisted-by: <harness>`, and `X-Agent-Harness: <harness>` without fabricating `X-Agent-Implementer`.
 
 ### Innermost-Agent-Wins & Commit Safety Guards
 
@@ -184,7 +185,7 @@ When `shims/git` intercepts `git commit` (or a non-`!` Git alias expanding to `c
 
 <br />
 
-- **CLI Agents (16):** Claude Code (`claude-code`), OpenAI Codex (`codex`), Gemini CLI (`gemini-cli`), OpenCode (`opencode`), Pi Agent (`pi`), Oh My Pi (`omp`), Aider (`aider`), Goose (`goose`), Crush (`crush`), Factory Droid (`droid`), Amp (`amp`), Qwen Code (`qwen-code`), Kimi Code (`kimi-code`), DeepSeek Harness (`dsh`), OpenHands (`openhands`), Hermes Agent (`hermes`).
+- **CLI Agents (17):** Antigravity CLI (`agy`), Claude Code (`claude-code`), OpenAI Codex (`codex`), Gemini CLI (`gemini-cli`), OpenCode (`opencode`), Pi Agent (`pi`), Oh My Pi (`omp`), Aider (`aider`), Goose (`goose`), Crush (`crush`), Factory Droid (`droid`), Amp (`amp`), Qwen Code (`qwen-code`), Kimi Code (`kimi-code`), DeepSeek Harness (`dsh`), OpenHands (`openhands`), Hermes Agent (`hermes`).
 - **AI-Native IDEs (5):** Antigravity (`antigravity`), Cursor (`cursor`), Windsurf (`windsurf`), Trae (`trae`), Kiro (`kiro`).
 - **VS Code / JetBrains Extension-ID Gated Harnesses (6):** Cline (`cline`), Roo Code (`roo-code`), Kilo Code (`kilocode`), GitHub Copilot (`copilot`), Continue (`continue`), Augment (`augment`) — matched only when the extension ID is present in the ancestor process tree so plain VS Code / JetBrains terminals remain clean human environments.
 

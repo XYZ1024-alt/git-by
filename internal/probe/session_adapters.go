@@ -29,6 +29,8 @@ type sessionProbeResult struct {
 // immediately without scanning directories by mtime.
 func resolveSessionModel(harnessBase, homeDir, repoRoot string, lookupEnv func(string) (string, bool)) (sessionProbeResult, bool) {
 	switch harnessBase {
+	case "agy", "antigravity":
+		return resolveAntigravitySession(harnessBase, homeDir, lookupEnv)
 	case "claude-code":
 		return resolveClaudeSession(homeDir, repoRoot, lookupEnv)
 	case "codex":
@@ -40,6 +42,112 @@ func resolveSessionModel(harnessBase, homeDir, repoRoot string, lookupEnv func(s
 	default:
 		return sessionProbeResult{}, false
 	}
+}
+
+func resolveAntigravitySession(harnessBase, homeDir string, lookupEnv func(string) (string, bool)) (sessionProbeResult, bool) {
+	convID, ok := lookupEnv("ANTIGRAVITY_CONVERSATION_ID")
+	if !ok {
+		return sessionProbeResult{}, false
+	}
+	convID = strings.TrimSpace(convID)
+	if !isSafeSessionToken(convID) {
+		return sessionProbeResult{}, false
+	}
+
+	paths := resolveAntigravityTranscriptPaths(harnessBase, convID, homeDir, lookupEnv)
+	if len(paths) == 0 {
+		return sessionProbeResult{}, false
+	}
+
+	type antigravityTranscriptEntry struct {
+		Source string `json:"source"`
+		Type   string `json:"type"`
+		Model  string `json:"model"`
+	}
+
+	needle := []byte(`"model"`)
+	for _, path := range paths {
+		var out sessionProbeResult
+		scanFileLinesReverse(path, needle, func(line []byte) bool {
+			var entry antigravityTranscriptEntry
+			if err := json.Unmarshal(line, &entry); err != nil {
+				return false
+			}
+			if entry.Model == "" {
+				return false
+			}
+			isModelStep := strings.EqualFold(strings.TrimSpace(entry.Source), "MODEL") ||
+				strings.EqualFold(strings.TrimSpace(entry.Type), "PLANNER_RESPONSE")
+			if !isModelStep {
+				return false
+			}
+			model, valid := sanitizeHarnessModel(harnessBase, entry.Model)
+			if !valid {
+				return false
+			}
+			out.model = model
+			out.source = "session:ANTIGRAVITY_CONVERSATION_ID"
+			return true
+		})
+		if out.model != "" {
+			return out, true
+		}
+	}
+	return sessionProbeResult{}, false
+}
+
+func resolveAntigravityTranscriptPaths(harnessBase, convID, homeDir string, lookupEnv func(string) (string, bool)) []string {
+	var appDirs []string
+	seen := make(map[string]struct{}, 4)
+	addAppDir := func(dir string) {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" || containsControlOrLineBreak(trimmed) {
+			return
+		}
+		cleaned := filepath.Clean(trimmed)
+		key := normalizeSlashPathLower(cleaned)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		appDirs = append(appDirs, cleaned)
+	}
+
+	if rawAppDir, ok := lookupEnv("ANTIGRAVITY_APP_DATA_DIR"); ok {
+		addAppDir(rawAppDir)
+	}
+
+	geminiDir := resolveAntigravityGeminiDir(homeDir, lookupEnv)
+	if geminiDir != "" {
+		subDirs := []string{"antigravity", "antigravity-ide", "antigravity-cli"}
+		if harnessBase == "agy" {
+			subDirs = []string{"antigravity-cli", "antigravity", "antigravity-ide"}
+		}
+		for _, sub := range subDirs {
+			addAppDir(filepath.Join(geminiDir, sub))
+		}
+	}
+
+	out := make([]string, 0, len(appDirs))
+	for _, appDir := range appDirs {
+		candidate := filepath.Join(appDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+		if st, err := os.Stat(candidate); err == nil && st.Mode().IsRegular() {
+			out = append(out, candidate)
+		}
+	}
+	return out
+}
+
+func resolveAntigravityGeminiDir(homeDir string, lookupEnv func(string) (string, bool)) string {
+	if lookupEnv != nil {
+		if envDir, ok := lookupEnv("ANTIGRAVITY_GEMINI_DIR"); ok && !containsControlOrLineBreak(envDir) && strings.TrimSpace(envDir) != "" {
+			return strings.TrimSpace(envDir)
+		}
+	}
+	if homeDir != "" {
+		return filepath.Join(homeDir, ".gemini")
+	}
+	return ""
 }
 
 func resolveClaudeSession(homeDir, repoRoot string, lookupEnv func(string) (string, bool)) (sessionProbeResult, bool) {

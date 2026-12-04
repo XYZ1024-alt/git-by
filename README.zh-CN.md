@@ -161,13 +161,14 @@ git config by.enabled false                    # 在当前仓库关闭被动 Shi
 4. **当前生效 Harness 专属 `*_MODEL` 环境变量** — 严格按命中的 Harness 读取对应变量（`claude-code` 读 `ANTHROPIC_MODEL` / `CLAUDE_MODEL`、`codex` 读 `CODEX_MODEL` / `OPENAI_MODEL`、`gemini-cli` 读 `GEMINI_MODEL`、`opencode` 读 `OPENCODE_MODEL`、`pi` 读 `PI_MODEL`、`aider` 读 `AIDER_MODEL`）。
 5. **最近祖先 CLI 进程命令行 `--model` / `-m` 参数** — 零 CGO 读取操作系统进程树命令行提取。
 6. **精确 `SESSION_ID` / `THREAD_ID` 绑定的尾部反向滑窗查找** — 仅在存在唯一会话主键时按 `64 KiB` 分块反向扫描（上限 `4 MiB`）：
+   - `agy` / `antigravity`（`ANTIGRAVITY_CONVERSATION_ID`）：`<appDataDir>/brain/<uuid>/.system_generated/logs/transcript.jsonl`（提取最后一条 `PLANNER_RESPONSE` 的完整 `model` ID，保留推理档位后缀）。
    - `claude-code`（`CLAUDE_CODE_SESSION_ID`）：`~/.claude/projects/*/<uuid>.jsonl`（提取最后一条 `assistant` 的 `message.model`）。
    - `codex`（`CODEX_THREAD_ID`）：`$CODEX_HOME/sessions/*/*/*/rollout-*-<uuid>.jsonl`（提取最后一条 `turn_context.payload.model`）。
    - `opencode`（`OPENCODE_SESSION_ID`）：仅解析纯 JSON 会话元数据（遇 SQLite `opencode.db` 静默跳过，坚守零外部依赖）。
    - `omp` / `pi`（`PI_SESSION_FILE` / `PI_SESSION_ID`）：反向扫描精确绑定的会话 `.jsonl`，提取当前生效模型与 `runtime.version`。
    - **严格多会话隔离：** 缺乏唯一会话 ID 时**严禁**按目录 `mtime` 盲扫，彻底杜绝多窗口并行会话串台。
-7. **消毒后的公开静态配置兜底** — 读取上限 `64 KiB`（仓库级优先于用户级：`.claude/settings.local.json`、`.claude/settings.json`、`~/.claude/settings.json`、`$CODEX_HOME/config.toml` / `~/.codex/config.toml`、`.gemini/settings.json`、`opencode.json`、`~/.omp/agent/config.yml`——当执行 `omp commit` 时按 `modelRoles.commit` → `smol` → `default` 顺序解析、`~/.pi/agent/config.yml` / `settings.json`、`.aider.conf.yml`）。所有来自外部或仓库文件的不可信值均须通过严格白名单校验（仅允许 `[A-Za-z0-9._:+/@-]`、上限 `128` 字节，拒绝空格、`\r`/`\n`、`<>` 与控制字符），非法值直接丢弃，阻断恶意仓库注入伪造 Author 或 Trailer。
-8. **Harness-only 回退** — 对于 Antigravity、Cursor、Windsurf 等不暴露动态模型的 GUI IDE，回退生成 `Author: <Name> by <harness>`、`Assisted-by: <harness>` 与 `X-Agent-Harness: <harness>`，绝不伪造 `X-Agent-Implementer`。
+7. **消毒后的公开静态配置兜底** — 读取上限 `64 KiB`（仓库级优先于用户级：`.claude/settings.local.json`、`.claude/settings.json`、`~/.claude/settings.json`、`$CODEX_HOME/config.toml` / `~/.codex/config.toml`、`.gemini/settings.json`、`~/.gemini/antigravity-cli/settings.json`、`opencode.json`、`~/.omp/agent/config.yml`——当执行 `omp commit` 时按 `modelRoles.commit` → `smol` → `default` 顺序解析、`~/.pi/agent/config.yml` / `settings.json`、`.aider.conf.yml`）。所有来自外部或仓库文件的不可信值均须通过严格白名单校验（仅允许 `[A-Za-z0-9._:+/@-]`、上限 `128` 字节，拒绝空格、`\r`/`\n`、`<>` 与控制字符），非法值直接丢弃，阻断恶意仓库注入伪造 Author 或 Trailer。
+8. **Harness-only 回退** — 对于 Cursor、Windsurf 等不暴露动态模型的 GUI IDE（或无活跃会话 ID 的内置终端），回退生成 `Author: <Name> by <harness>`、`Assisted-by: <harness>` 与 `X-Agent-Harness: <harness>`，绝不伪造 `X-Agent-Implementer`。
 
 ### 最近祖先优先（Innermost-Agent-Wins）与提交门禁保护
 
@@ -184,7 +185,7 @@ git config by.enabled false                    # 在当前仓库关闭被动 Shi
 
 <br />
 
-- **CLI 智能体（16 款）：** Claude Code (`claude-code`)、OpenAI Codex (`codex`)、Gemini CLI (`gemini-cli`)、OpenCode (`opencode`)、Pi Agent (`pi`)、Oh My Pi (`omp`)、Aider (`aider`)、Goose (`goose`)、Crush (`crush`)、Factory Droid (`droid`)、Amp (`amp`)、Qwen Code (`qwen-code`)、Kimi Code (`kimi-code`)、DeepSeek Harness (`dsh`)、OpenHands (`openhands`)、Hermes Agent (`hermes`)。
+- **CLI 智能体（17 款）：** Antigravity CLI (`agy`)、Claude Code (`claude-code`)、OpenAI Codex (`codex`)、Gemini CLI (`gemini-cli`)、OpenCode (`opencode`)、Pi Agent (`pi`)、Oh My Pi (`omp`)、Aider (`aider`)、Goose (`goose`)、Crush (`crush`)、Factory Droid (`droid`)、Amp (`amp`)、Qwen Code (`qwen-code`)、Kimi Code (`kimi-code`)、DeepSeek Harness (`dsh`)、OpenHands (`openhands`)、Hermes Agent (`hermes`)。
 - **AI 原生 IDE（5 款）：** Antigravity (`antigravity`)、Cursor (`cursor`)、Windsurf (`windsurf`)、Trae (`trae`)、Kiro (`kiro`)。
 - **VS Code / JetBrains 扩展 ID 精确门控（6 款）：** Cline (`cline`)、Roo Code (`roo-code`)、Kilo Code (`kilocode`)、GitHub Copilot (`copilot`)、Continue (`continue`)、Augment (`augment`)——仅在祖先进程链命中对应扩展 ID 时激活，确保普通 VS Code / JetBrains 终端保持纯净人类环境。
 
