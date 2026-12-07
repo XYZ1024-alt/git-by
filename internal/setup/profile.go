@@ -74,8 +74,7 @@ func planProfiles(homeDir string, lookup func(string) (string, bool), goos strin
 
 	case "windows":
 		ps7Path := filepath.Join(homeDir, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1")
-		ps5Dir := filepath.Join(homeDir, "Documents", "WindowsPowerShell")
-		ps5Path := filepath.Join(ps5Dir, "Microsoft.PowerShell_profile.ps1")
+		ps5Path := filepath.Join(homeDir, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")
 		return []profileTarget{
 			{
 				name:            "PowerShell profile",
@@ -88,7 +87,7 @@ func planProfiles(homeDir string, lookup func(string) (string, bool), goos strin
 				name:            "Windows PowerShell 5.1 profile",
 				path:            ps5Path,
 				kind:            profilePowerShell,
-				createIfMissing: dirExists(ps5Dir),
+				createIfMissing: true,
 				preferCRLF:      true,
 			},
 			{

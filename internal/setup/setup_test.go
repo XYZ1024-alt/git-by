@@ -254,7 +254,7 @@ func TestRun_LinuxProfilesAndEnvironmentD(t *testing.T) {
 func TestRun_WindowsProfilesAndFlags(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(filepath.Join(home, "Documents", "WindowsPowerShell"), 0o755); err != nil {
+	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	targetBin := filepath.Join(tmp, "bin", "git-by.exe")
@@ -273,7 +273,8 @@ func TestRun_WindowsProfilesAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("windows install failed: %v", err)
 	}
-	// shim + PowerShell 7 + WindowsPowerShell 5.1 + .bashrc + .bash_profile
+	// shim + PowerShell 7 + WindowsPowerShell 5.1 (created even when Documents\WindowsPowerShell was absent) + .bashrc + .bash_profile
+	// (Windows User PATH is skipped in isolated test HOME unless GIT_BY_WINDOWS_USER_PATH_FILE is provided.)
 	if sum.ActiveCount != 5 {
 		t.Fatalf("ActiveCount = %d, want 5; results=%+v", sum.ActiveCount, sum.Results)
 	}
@@ -284,7 +285,16 @@ func TestRun_WindowsProfilesAndFlags(t *testing.T) {
 		t.Fatalf("read ps7 profile: %v", err)
 	}
 	if !strings.Contains(string(ps7Data), MarkerStart) || !strings.Contains(string(ps7Data), `$env:PATH`) {
-		t.Fatalf("unexpected PowerShell profile:\n%s", string(ps7Data))
+		t.Fatalf("unexpected PowerShell 7 profile:\n%s", string(ps7Data))
+	}
+
+	ps5Path := filepath.Join(home, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")
+	ps5Data, err := os.ReadFile(ps5Path)
+	if err != nil {
+		t.Fatalf("expected Windows PowerShell 5.1 profile created by default: %v", err)
+	}
+	if !strings.Contains(string(ps5Data), MarkerStart) || !strings.Contains(string(ps5Data), `$env:PATH`) {
+		t.Fatalf("unexpected Windows PowerShell 5.1 profile:\n%s", string(ps5Data))
 	}
 
 	// Git Bash files MUST use LF (no CRLF) so bash does not choke on \r.
@@ -719,8 +729,8 @@ func TestDiagnose(t *testing.T) {
 				configuredCount++
 			}
 		}
-		if configuredCount < 3 {
-			t.Fatalf("expected at least 3 configured windows profiles, got %+v", diag.Profiles)
+		if configuredCount != 4 {
+			t.Fatalf("expected all 4 windows profiles configured (PS7, PS5.1, .bashrc, .bash_profile), got %d: %+v", configuredCount, diag.Profiles)
 		}
 	})
 
@@ -1013,5 +1023,243 @@ func TestGlobalHookScripts_ShellFastPathAndMissingBinaryFailOpen(t *testing.T) {
 	cmdMissing.Dir = repoDir
 	if out, err := cmdMissing.CombinedOutput(); err != nil {
 		t.Fatalf("commit-msg with missing GIT_BY_BIN must fail open (exit 0), got %v\n%s", err, string(out))
+	}
+}
+
+func TestWindowsShim_NeverCallsSymlinkAndReplacesLegacySymlink(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, ".git-by")
+	shimDir := filepath.Join(baseDir, "shims")
+	shimPath := filepath.Join(shimDir, "git.exe")
+	verPath := filepath.Join(baseDir, VersionFileName)
+
+	targetBin := filepath.Join(tmp, "bin", "git-by.exe")
+	const payload = "standalone-windows-binary-v1.0.4"
+	writeFakeExecutable(t, targetBin, payload)
+
+	var tick int64 = 5000
+	forbidSymlinkFS := shimFS{
+		symlink: func(_, _ string) error {
+			t.Fatalf("installWindowsShim must never attempt fs.symlink on Windows")
+			return nil
+		},
+		rename:  os.Rename,
+		remove:  os.Remove,
+		nowNano: func() int64 { tick++; return tick },
+	}
+
+	// 1. Fresh install deploys a standalone binary copy without calling symlink.
+	res, err := installWindowsShim(forbidSymlinkFS, shimDir, shimPath, verPath, targetBin, "1.0.4", false)
+	if err != nil {
+		t.Fatalf("installWindowsShim failed: %v", err)
+	}
+	if res.Action != ActionInstalled || !strings.Contains(res.Reason, "copy <-") {
+		t.Fatalf("unexpected fresh install result: %+v", res)
+	}
+	info, err := os.Lstat(shimPath)
+	if err != nil {
+		t.Fatalf("Lstat shimPath: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("shimPath must be a regular file, got symlink")
+	}
+
+	// 2. Re-run with matching content & version skips.
+	resSkip, err := installWindowsShim(forbidSymlinkFS, shimDir, shimPath, verPath, targetBin, "1.0.4", false)
+	if err != nil {
+		t.Fatalf("idempotent installWindowsShim failed: %v", err)
+	}
+	if resSkip.Action != ActionSkipped {
+		t.Fatalf("expected ActionSkipped, got %+v", resSkip)
+	}
+
+	// 3. Legacy NTFS/POSIX symlink shim (even with matching version stamp!) must be
+	// detected by Diagnose (ShimIsSymlink=true) and replaced with a real binary copy.
+	if err := os.Remove(shimPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetBin, shimPath); err != nil {
+		t.Skipf("host does not permit os.Symlink in test environment: %v", err)
+	}
+
+	diagBefore := Diagnose(DiagnoseOptions{
+		HomeDir:    tmp,
+		AppVersion: "1.0.4",
+		LookupEnv:  makeLookup(nil),
+		SelfExe:    targetBin,
+		GOOS:       "windows",
+	})
+	if !diagBefore.ShimExists || !diagBefore.ShimIsSymlink {
+		t.Fatalf("expected ShimExists && ShimIsSymlink before upgrade, got %+v", diagBefore)
+	}
+
+	dryRes, err := installWindowsShim(forbidSymlinkFS, shimDir, shimPath, verPath, targetBin, "1.0.4", true)
+	if err != nil {
+		t.Fatalf("dry-run legacy symlink upgrade failed: %v", err)
+	}
+	if dryRes.Action != ActionUpdated || !strings.Contains(dryRes.Reason, "legacy symlink") {
+		t.Fatalf("expected ActionUpdated for legacy symlink dry-run, got %+v", dryRes)
+	}
+	if linfo, err := os.Lstat(shimPath); err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("dry-run must leave legacy symlink untouched")
+	}
+
+	upRes, err := installWindowsShim(forbidSymlinkFS, shimDir, shimPath, verPath, targetBin, "1.0.4", false)
+	if err != nil {
+		t.Fatalf("legacy symlink upgrade failed: %v", err)
+	}
+	if upRes.Action != ActionUpdated || !strings.Contains(upRes.Reason, "replaced legacy symlink") {
+		t.Fatalf("expected ActionUpdated replacing legacy symlink, got %+v", upRes)
+	}
+
+	afterInfo, err := os.Lstat(shimPath)
+	if err != nil {
+		t.Fatalf("Lstat upgraded shim: %v", err)
+	}
+	if afterInfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("upgraded shim is still a symlink")
+	}
+	gotBytes, err := os.ReadFile(shimPath)
+	if err != nil || string(gotBytes) != payload {
+		t.Fatalf("upgraded shim payload = %q (err=%v), want %q", string(gotBytes), err, payload)
+	}
+	origBytes, err := os.ReadFile(targetBin)
+	if err != nil || string(origBytes) != payload {
+		t.Fatalf("targetBin must remain intact after replacing symlink, got %q (err=%v)", string(origBytes), err)
+	}
+
+	diagAfter := Diagnose(DiagnoseOptions{
+		HomeDir:    tmp,
+		AppVersion: "1.0.4",
+		LookupEnv:  makeLookup(nil),
+		SelfExe:    targetBin,
+		GOOS:       "windows",
+	})
+	if !diagAfter.ShimExists || diagAfter.ShimIsSymlink {
+		t.Fatalf("expected ShimIsSymlink=false after upgrade, got %+v", diagAfter)
+	}
+}
+
+func TestRun_WindowsUserPathLifecycleViaFileSeam(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := filepath.Join(tmp, "bin", "git-by.exe")
+	writeFakeExecutable(t, targetBin, "win-bin-v1.0.4")
+
+	userPathFile := filepath.Join(tmp, "hkcu-user-path.txt")
+	origUserPath := `%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Program Files\Git\cmd`
+	if err := os.WriteFile(userPathFile, []byte(origUserPath), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		UserPathFileEnv: userPathFile,
+	}
+	baseOpts := Options{
+		HomeDir:    home,
+		AppVersion: "1.0.4",
+		TargetBin:  targetBin,
+		LookupEnv:  makeLookup(env),
+		NoHooks:    true,
+		GOOS:       "windows",
+	}
+	shimDir := ShimDir(home, baseOpts.LookupEnv)
+
+	// 1. Dry-run reports Windows User PATH update without modifying the backing file.
+	dryOpts := baseOpts
+	dryOpts.DryRun = true
+	drySum, err := Run(dryOpts)
+	if err != nil {
+		t.Fatalf("DryRun failed: %v", err)
+	}
+	if drySum.ActiveCount != 6 { // shim + 4 profiles + Windows User PATH
+		t.Fatalf("DryRun ActiveCount = %d, want 6; results=%+v", drySum.ActiveCount, drySum.Results)
+	}
+	if b, _ := os.ReadFile(userPathFile); string(b) != origUserPath {
+		t.Fatalf("DryRun modified user PATH file: %q", string(b))
+	}
+
+	// 2. --no-path does not touch Windows User PATH.
+	noPathHome := filepath.Join(tmp, "nopath-home")
+	noPathOpts := baseOpts
+	noPathOpts.HomeDir = noPathHome
+	noPathOpts.NoPath = true
+	if _, err := Run(noPathOpts); err != nil {
+		t.Fatalf("NoPath install failed: %v", err)
+	}
+	if b, _ := os.ReadFile(userPathFile); string(b) != origUserPath {
+		t.Fatalf("NoPath modified user PATH file: %q", string(b))
+	}
+
+	// 3. Install prepends shimDir to User PATH while preserving %USERPROFILE% unexpanded.
+	sum, err := Run(baseOpts)
+	if err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+	if sum.ActiveCount != 6 {
+		t.Fatalf("install ActiveCount = %d, want 6; results=%+v", sum.ActiveCount, sum.Results)
+	}
+	gotPathBytes, err := os.ReadFile(userPathFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInstalledPath := shimDir + ";" + origUserPath
+	if string(gotPathBytes) != wantInstalledPath {
+		t.Fatalf("User PATH =\n  %q\nwant:\n  %q", string(gotPathBytes), wantInstalledPath)
+	}
+
+	// 4. Second run is completely idempotent.
+	sum2, err := Run(baseOpts)
+	if err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+	if sum2.ActiveCount != 0 {
+		t.Fatalf("expected ActiveCount=0 on idempotent re-run, got %d; results=%+v", sum2.ActiveCount, sum2.Results)
+	}
+
+	// 5. Demoted / duplicate case-variant shimDir in User PATH is re-promoted to index 0.
+	demoted := `C:\Program Files\Git\cmd;` + strings.ToLower(shimDir) + `\;` + `%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;` + shimDir
+	if err := os.WriteFile(userPathFile, []byte(demoted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum3, err := Run(baseOpts)
+	if err != nil {
+		t.Fatalf("re-promote run failed: %v", err)
+	}
+	if sum3.ActiveCount != 1 {
+		t.Fatalf("expected only Windows User PATH updated (ActiveCount=1), got %d; results=%+v", sum3.ActiveCount, sum3.Results)
+	}
+	repromotedBytes, _ := os.ReadFile(userPathFile)
+	wantRepromoted := shimDir + `;C:\Program Files\Git\cmd;%USERPROFILE%\AppData\Local\Microsoft\WindowsApps`
+	if string(repromotedBytes) != wantRepromoted {
+		t.Fatalf("repromoted User PATH =\n  %q\nwant:\n  %q", string(repromotedBytes), wantRepromoted)
+	}
+
+	// 6. Uninstall removes shimDir cleanly and preserves remaining entries.
+	unOpts := baseOpts
+	unOpts.Uninstall = true
+	unSum, err := Run(unOpts)
+	if err != nil {
+		t.Fatalf("uninstall failed: %v", err)
+	}
+	if unSum.ActiveCount != 6 {
+		t.Fatalf("uninstall ActiveCount = %d, want 6; results=%+v", unSum.ActiveCount, unSum.Results)
+	}
+	afterUninstallBytes, _ := os.ReadFile(userPathFile)
+	wantAfterUninstall := `C:\Program Files\Git\cmd;%USERPROFILE%\AppData\Local\Microsoft\WindowsApps`
+	if string(afterUninstallBytes) != wantAfterUninstall {
+		t.Fatalf("User PATH after uninstall =\n  %q\nwant:\n  %q", string(afterUninstallBytes), wantAfterUninstall)
+	}
+
+	// 7. Second uninstall skips cleanly.
+	unSum2, err := Run(unOpts)
+	if err != nil {
+		t.Fatalf("second uninstall failed: %v", err)
+	}
+	if unSum2.ActiveCount != 0 {
+		t.Fatalf("expected ActiveCount=0 on second uninstall, got %d; results=%+v", unSum2.ActiveCount, unSum2.Results)
 	}
 }

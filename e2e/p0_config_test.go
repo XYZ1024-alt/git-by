@@ -447,6 +447,74 @@ func TestF5_SetupDryRunNoPathAndValidation(t *testing.T) {
 	}
 }
 
+func TestF5_WindowsSandboxBinaryCopyAndUserPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific sandbox shim copy and User PATH CLI test")
+	}
+
+	env := NewTestEnv(t)
+	userPathFile := filepath.Join(env.Root, "user-path.txt")
+	origUserPath := `%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Program Files\Git\cmd`
+	if err := os.WriteFile(userPathFile, []byte(origUserPath), 0o644); err != nil {
+		t.Fatalf("seed userPathFile: %v", err)
+	}
+	extra := map[string]string{
+		"GIT_BY_WINDOWS_USER_PATH_FILE": userPathFile,
+	}
+
+	// 1) `git by setup` installs standalone binary copy (never symlink), PS 5.1 profile, and User PATH.
+	install := env.RunGitBy(env.WorkRoot, extra, "", "setup", "--no-color")
+	install.RequireSuccess(t, "git by setup on Windows")
+
+	shimPath := filepath.Join(env.Home, ".git-by", "shims", "git.exe")
+	shimDir := filepath.Dir(shimPath)
+	linfo, err := os.Lstat(shimPath)
+	if err != nil {
+		t.Fatalf("Lstat %s: %v", shimPath, err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("Windows shim %s must be a standalone binary copy, not a symlink", shimPath)
+	}
+	if !env.HomeFileExists("Documents/WindowsPowerShell/Microsoft.PowerShell_profile.ps1") {
+		t.Fatalf("expected Windows PowerShell 5.1 profile created by default")
+	}
+
+	gotPathBytes, err := os.ReadFile(userPathFile)
+	if err != nil {
+		t.Fatalf("read userPathFile: %v", err)
+	}
+	if string(gotPathBytes) != shimDir+";"+origUserPath {
+		t.Fatalf("User PATH after setup = %q, want %q", string(gotPathBytes), shimDir+";"+origUserPath)
+	}
+
+	// 2) Legacy symlink shim is upgraded to a real binary copy even when shim-version matches.
+	if err := os.Remove(shimPath); err != nil {
+		t.Fatalf("remove shim for legacy symlink test: %v", err)
+	}
+	if symlinkErr := os.Symlink(BuiltBinPath(), shimPath); symlinkErr == nil {
+		upgrade := env.RunGitBy(env.WorkRoot, extra, "", "setup", "--no-color")
+		upgrade.RequireSuccess(t, "git by setup upgrading legacy symlink")
+		upgradedInfo, statErr := os.Lstat(shimPath)
+		if statErr != nil {
+			t.Fatalf("Lstat upgraded shim: %v", statErr)
+		}
+		if upgradedInfo.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("expected legacy symlink shim upgraded to regular binary file")
+		}
+	}
+
+	// 3) `--uninstall` removes shimDir from User PATH cleanly.
+	uninstall := env.RunGitBy(env.WorkRoot, extra, "", "setup", "--uninstall", "--no-color")
+	uninstall.RequireSuccess(t, "git by setup --uninstall on Windows")
+	afterUninstallBytes, err := os.ReadFile(userPathFile)
+	if err != nil {
+		t.Fatalf("read userPathFile after uninstall: %v", err)
+	}
+	if string(afterUninstallBytes) != origUserPath {
+		t.Fatalf("User PATH after uninstall = %q, want %q", string(afterUninstallBytes), origUserPath)
+	}
+}
+
 // --- Zero-MCP Enforcement ---
 
 func TestZeroMCP_SubcommandRejected(t *testing.T) {

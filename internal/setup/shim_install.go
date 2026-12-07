@@ -161,16 +161,15 @@ func installWindowsShim(
 
 	existed := false
 	upToDate := false
+	replacedSymlink := false
 	if info, err := os.Lstat(shimPath); err == nil {
 		existed = true
 		if info.Mode()&os.ModeSymlink != 0 {
-			if currentTarget, err := os.Readlink(shimPath); err == nil && strings.EqualFold(filepath.Clean(currentTarget), filepath.Clean(targetBin)) {
-				upToDate = true
-			}
-		} else {
-			if same, err := filesHaveSameContent(shimPath, targetBin); err == nil && same {
-				upToDate = true
-			}
+			// Legacy NTFS symlink shims fail with ERROR_NO_ASSOCIATION inside
+			// Windows AppContainer sandboxes; always upgrade them to standalone binary copies.
+			replacedSymlink = true
+		} else if same, err := filesHaveSameContent(shimPath, targetBin); err == nil && same {
+			upToDate = true
 		}
 	}
 
@@ -188,7 +187,14 @@ func installWindowsShim(
 	}
 
 	if dryRun {
-		res.Reason = "deploy <- " + targetBin
+		switch {
+		case replacedSymlink:
+			res.Reason = "replace legacy symlink with copy <- " + targetBin
+		case !upToDate:
+			res.Reason = "copy <- " + targetBin
+		default:
+			res.Reason = "updated version stamp"
+		}
 		return res, nil
 	}
 
@@ -198,12 +204,12 @@ func installWindowsShim(
 
 	if !upToDate {
 		tmpPath := filepath.Join(shimDir, fmt.Sprintf(".git.exe.tmp.%d.%d", os.Getpid(), fs.nowNano()))
-		if err := fs.symlink(targetBin, tmpPath); err == nil {
-			res.Reason = "symlink -> " + targetBin
+		if copyErr := copyFileAtomicStage(targetBin, tmpPath); copyErr != nil {
+			return res, fmt.Errorf("copy git-by binary to shim staging file: %w", copyErr)
+		}
+		if replacedSymlink {
+			res.Reason = "replaced legacy symlink with copy <- " + targetBin
 		} else {
-			if copyErr := copyFileAtomicStage(targetBin, tmpPath); copyErr != nil {
-				return res, fmt.Errorf("copy git-by binary to shim staging file: %w", copyErr)
-			}
 			res.Reason = "copy <- " + targetBin
 		}
 

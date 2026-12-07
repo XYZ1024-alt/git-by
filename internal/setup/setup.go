@@ -49,9 +49,9 @@ type Options struct {
 }
 
 // TargetResult reports the action performed on a single shim, hooks, profile,
-// or system PATH entry.
+// User PATH, or Machine PATH entry.
 type TargetResult struct {
-	Kind   string `json:"kind"` // "shim", "hooks", "profile", "system-path"
+	Kind   string `json:"kind"` // "shim", "hooks", "profile", "user-path", "system-path"
 	Name   string `json:"name"`
 	Path   string `json:"path"`
 	Action Action `json:"action"`
@@ -219,6 +219,10 @@ func Run(opts Options) (Summary, error) {
 			}
 			summary.addResult(hookRes)
 		}
+
+		if goos == "windows" && !opts.DryRun {
+			ensureSandboxExecuteACLs(baseDir, shimDir, hooksDir, shimPath)
+		}
 	}
 
 	if !opts.NoPath {
@@ -230,8 +234,16 @@ func Run(opts Options) (Summary, error) {
 			summary.addResult(res)
 		}
 
+		if goos == "windows" {
+			userRes, err := updateWindowsUserPath(homeDir, shimDir, lookup, opts.Uninstall, opts.DryRun)
+			if err != nil {
+				return summary, err
+			}
+			summary.addResult(userRes)
+		}
+
 		if opts.System {
-			sysRes, err := updateSystemMachinePath(shimDir, opts.Uninstall, opts.DryRun)
+			sysRes, err := updateSystemMachinePath(shimDir, lookup, opts.Uninstall, opts.DryRun)
 			if err != nil {
 				return summary, err
 			}
