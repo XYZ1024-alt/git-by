@@ -90,7 +90,7 @@ func (a *App) cmdDoctor(args []string) int {
 		issues = append(issues, fmt.Sprintf("failed to resolve home directory: %v", homeErr))
 	}
 
-	diag := setup.Diagnose(setup.DiagnoseOptions{
+	diag := a.runDiagnose(setup.DiagnoseOptions{
 		HomeDir:    homeDir,
 		AppVersion: version,
 		LookupEnv:  lookup,
@@ -118,6 +118,9 @@ func (a *App) cmdDoctor(args []string) int {
 	} else {
 		if !diag.ShimRunnable {
 			issues = append(issues, fmt.Sprintf("git shim is not runnable or has a broken target: %s", diag.ShimBinaryPath))
+		}
+		if diag.GOOS == "windows" && diag.ShimIsSymlink {
+			issues = append(issues, fmt.Sprintf("git shim on Windows is a legacy symlink (%s); run 'git by setup' to replace with a sandbox-safe binary copy", diag.ShimBinaryPath))
 		}
 		if !diag.VersionMatch {
 			installedVer := diag.InstalledVersion
@@ -328,6 +331,15 @@ func (a *App) cmdDoctor(args []string) int {
 		fmt.Fprintf(a.stdout, "    %s Shim binary: not installed at %s (run 'git by setup')\n", p.yellow("[WARN]"), diag.ShimBinaryPath)
 	} else if !diag.ShimRunnable {
 		fmt.Fprintf(a.stdout, "    %s Shim binary: broken or not executable (%s)\n", p.yellow("[FAIL]"), diag.ShimBinaryPath)
+		if diag.GOOS == "windows" && diag.ShimIsSymlink {
+			fmt.Fprintf(a.stdout, "    %s Windows symlink shims can fail inside AppContainer sandboxes; run 'git by setup' to replace with a binary copy\n", p.yellow("[WARN]"))
+		}
+	} else if diag.GOOS == "windows" && diag.ShimIsSymlink {
+		targetNote := "legacy symlink"
+		if diag.ShimTarget != "" {
+			targetNote = "legacy symlink -> " + diag.ShimTarget
+		}
+		fmt.Fprintf(a.stdout, "    %s Shim binary: %s (%s; can fail inside Windows AppContainer sandboxes — run 'git by setup' to replace with a binary copy)\n", p.yellow("[WARN]"), diag.ShimBinaryPath, targetNote)
 	} else {
 		kind := "copy"
 		if diag.ShimIsSymlink {

@@ -163,6 +163,9 @@ func (e *testEnv) applyProcessEnv(extra map[string]string) func(string) (string,
 	e.t.Setenv("GIT_CONFIG_GLOBAL", e.globalCfg)
 	e.t.Setenv("GIT_CEILING_DIRECTORIES", e.rootDir)
 	e.t.Setenv("GIT_BY_NO_PROCESS_PROBE", "1")
+	if _, ok := extra["GIT_BY_SKIP_REGISTRY"]; !ok {
+		e.t.Setenv("GIT_BY_SKIP_REGISTRY", "1")
+	}
 	// Clear any ambient GIT_BY_* / AI host / GIT_AUTHOR_* / GIT_COMMITTER_* / NO_COLOR in host shell.
 	for _, k := range []string{
 		"GIT_BY_ORCHESTRATOR",

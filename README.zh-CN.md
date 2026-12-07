@@ -112,9 +112,9 @@ git by setup
 | :--- | :--- | :--- |
 | **macOS** | `~/.zshenv`、`~/.zprofile`、`~/.zshrc`、`~/.bashrc`（若存在）、`~/.config/fish/conf.d/git-by.fish` | 在系统 `/etc/zprofile` 运行 `path_helper` 重排 `/usr/bin` 之后再次将 Shim 顶回首位；软链接优先指向 `$PATH` 中的稳定 `git-by` 路径（防止 Homebrew 升级后悬空）。 |
 | **Linux** | `~/.zshenv`、`~/.profile`、`~/.bashrc`、`~/.config/fish/conf.d/git-by.fish`、`~/.config/environment.d/10-git-by.conf` | 通过 `environment.d` 让 systemd 桌面会话与 IDE 直接继承 Shim `$PATH`。 |
-| **Windows** | PowerShell 7 与 Windows PowerShell 5.1 `$PROFILE`、Git Bash（`~/.bashrc`、`~/.bash_profile`） | 默认免提权、后台非 Profile 进程零开销；采用原子拷贝 + 版本校验与 NTFS `Rename-Aside`，升级卸载不自锁。 |
+| **Windows** | PowerShell 7 与 Windows PowerShell 5.1 `$PROFILE`、Git Bash（`~/.bashrc`、`~/.bash_profile`）、`HKCU\Environment\Path`（用户级 `PATH`） | 全程免管理员提权；始终部署独立静态二进制副本（绝不创建 NTFS 符号链接）并结合 `Rename-Aside` 实现升级与卸载零自锁，同时自动授予 AppContainer 沙箱读取与执行 ACL（`ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES`），确保 `agy`、`codex` 等受限沙箱环境无缝执行 `shims\git.exe`。 |
 
-> **Windows `Machine PATH` 说明与可选 `--system`：** Windows 拼装进程 `PATH` 固定按 `Machine PATH + User PATH` 顺序，而 Git for Windows 默认写入系统级 `Machine PATH`（`C:\Program Files\Git\cmd`），因此修改用户注册表 `HKCU\Environment\Path` 无法排在系统 Git 之前。默认情况下，`git by setup` 通过 Shell Profile 末尾置顶即可无缝覆盖交互式终端；若希望同时覆盖 `pwsh -NoProfile`、直接 `CreateProcess("git")` 的子进程或桌面 GUI 提交按钮，可在以管理员身份运行的终端中执行 **`git by setup --system`**，将 `%USERPROFILE%\.git-by\shims` 置顶写入系统 `Machine PATH`。
+> **Windows 用户级 `PATH`、AppContainer 沙箱兼容与可选 `--system`：** 默认情况下（无需管理员权限），`git by setup` 会同时将 `%USERPROFILE%\.git-by\shims` 写入用户注册表 `HKCU\Environment\Path`（使 `agy`、`codex` 等基于注册表 `PATH` 初始化权限的 Windows AppContainer 沙箱在启动时自动识别并放行 Shim 目录），并在 PowerShell 7、Windows PowerShell 5.1 与 Git Bash Profile 末尾将其置顶至系统 Git 之前。由于 Windows 拼装原生进程环境变量固定遵循 `Machine PATH + User PATH` 顺序，而 Git for Windows 通常位于系统级 `Machine PATH`（`C:\Program Files\Git\cmd`），若希望不加载 Shell Profile 的调用场景（如 `pwsh -NoProfile`、直接 `CreateProcess("git")` 派生的子进程或桌面 GUI 提交按钮）同样优先命中 Shim，可在以管理员身份运行的终端中执行 **`git by setup --system`**，将 `%USERPROFILE%\.git-by\shims` 一并置顶写入 `HKLM` 系统 `Machine PATH`。
 
 首次配置完成后：
 
@@ -373,10 +373,10 @@ flowchart TD
 <br />
 
 **`git by setup`**
-- `--no-path` — 跳过修改任何 Shell Profile 或 Windows 注册表
+- `--no-path` — 跳过修改任何 Shell Profile 与 Windows `PATH` 注册表（`HKCU` 用户 `PATH` / `HKLM` 系统 `PATH`）
 - `--no-hooks` — 跳过安装 `~/.git-by/hooks` 与配置全局 `core.hooksPath`
-- `--system` — 仅 Windows（需在以管理员身份运行的终端中执行）：在系统 `Machine PATH` 中置顶或移除 `%USERPROFILE%\.git-by\shims` 并广播 `WM_SETTINGCHANGE`
-- `--uninstall`（别名 `--remove`）— 删除 Shim 文件、移除受管全局钩子（并还原 `by.previousHooksPath`）以及无损剥离各配置中的 `# >>> git-by initialize >>>` 标记块
+- `--system` — 仅 Windows（需在以管理员身份运行的终端中执行）：额外在 `HKLM` 系统 `Machine PATH` 中置顶或移除 `%USERPROFILE%\.git-by\shims` 并广播 `WM_SETTINGCHANGE`
+- `--uninstall`（别名 `--remove`）— 删除 Shim 文件、移除受管全局钩子（并还原 `by.previousHooksPath`），无损剥离各 Shell Profile 中的 `# >>> git-by initialize >>>` 标记块并清理 Windows `PATH` 条目
 - `--dry-run` — 仅预览变更计划，零磁盘及注册表写入
 - `--no-color` — 禁用 ANSI 颜色输出
 

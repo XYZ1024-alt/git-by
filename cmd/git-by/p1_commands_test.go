@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -425,6 +426,206 @@ func TestDoctorCommandHealthChecks(t *testing.T) {
 	}
 }
 
+func TestDoctorWindowsLegacySymlinkWarningAndUnixSymlinkOK(t *testing.T) {
+	env := newTestRepo(t)
+	repo := env.repoDir
+	baseLookup := env.applyProcessEnv(nil)
+
+	gitExe, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runWithDiag := func(diag setup.Diagnosis, args ...string) (int, string, string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		app := &App{
+			stdin:     strings.NewReader(""),
+			stdout:    &stdout,
+			stderr:    &stderr,
+			lookupEnv: baseLookup,
+			workDir:   repo,
+			diagnoseFn: func(setup.DiagnoseOptions) setup.Diagnosis {
+				return diag
+			},
+		}
+		code := app.Run(append([]string{"doctor"}, args...))
+		return code, stdout.String(), stderr.String()
+	}
+
+	healthyWinCopy := setup.Diagnosis{
+		GOOS:                 "windows",
+		GitByInPath:          true,
+		GitByPath:            `C:\tools\git-by.exe`,
+		ShimDir:              `C:\Users\alice\.git-by\shims`,
+		ShimBinaryPath:       `C:\Users\alice\.git-by\shims\git.exe`,
+		ShimExists:           true,
+		ShimRunnable:         true,
+		ShimIsSymlink:        false,
+		InstalledVersion:     version,
+		AppVersion:           version,
+		VersionMatch:         true,
+		ShimDirInPath:        true,
+		ActiveInCurrentShell: true,
+		FirstGitInPath:       `C:\Users\alice\.git-by\shims\git.exe`,
+		RealGitPath:          gitExe,
+		HooksDir:             `C:\Users\alice\.git-by\hooks`,
+	}
+
+	// 1. Windows standalone binary copy is healthy ([OK]).
+	code, copyOut, copyErr := runWithDiag(healthyWinCopy, "--strict", "--no-color")
+	if code != 0 || copyErr != "" {
+		t.Fatalf("expected healthy Windows copy shim to pass --strict, got code=%d stderr=%q\n%s", code, copyErr, copyOut)
+	}
+	if !strings.Contains(copyOut, `[OK] Shim binary: C:\Users\alice\.git-by\shims\git.exe (copy)`) || !strings.Contains(copyOut, "All health checks passed.") {
+		t.Fatalf("unexpected Windows copy doctor output:\n%s", copyOut)
+	}
+
+	// 2. Windows legacy symlink shim emits [WARN], records an issue, exits 0 without --strict, and exits 1 with --strict.
+	winSymlink := healthyWinCopy
+	winSymlink.ShimIsSymlink = true
+	winSymlink.ShimTarget = `C:\tools\git-by.exe`
+
+	code, warnOut, warnErr := runWithDiag(winSymlink, "--no-color")
+	if code != 0 || warnErr != "" {
+		t.Fatalf("expected non-strict doctor on Windows symlink to exit 0, got code=%d stderr=%q", code, warnErr)
+	}
+	for _, want := range []string{
+		"[WARN] Shim binary:",
+		`legacy symlink -> C:\tools\git-by.exe`,
+		"AppContainer sandboxes",
+		"run 'git by setup'",
+		"1 warning(s)/issue(s) detected.",
+	} {
+		if !strings.Contains(warnOut, want) {
+			t.Fatalf("Windows symlink doctor output missing %q:\n%s", want, warnOut)
+		}
+	}
+
+	strictCode, _, _ := runWithDiag(winSymlink, "--strict", "--no-color")
+	if strictCode != 1 {
+		t.Fatalf("expected doctor --strict to exit 1 on Windows legacy symlink, got %d", strictCode)
+	}
+
+	jsonCode, warnJSON, _ := runWithDiag(winSymlink, "--json", "--strict")
+	if jsonCode != 1 {
+		t.Fatalf("expected doctor --json --strict to exit 1 on Windows legacy symlink, got %d\n%s", jsonCode, warnJSON)
+	}
+	var winRep doctorJSONReport
+	if err := json.Unmarshal([]byte(warnJSON), &winRep); err != nil {
+		t.Fatalf("decode Windows symlink doctor JSON: %v\n%s", err, warnJSON)
+	}
+	if winRep.Healthy || !winRep.Shim.ShimIsSymlink || len(winRep.Issues) != 1 {
+		t.Fatalf("expected unhealthy report with 1 symlink issue, got %+v", winRep)
+	}
+	if !strings.Contains(winRep.Issues[0], "legacy symlink") || !strings.Contains(winRep.Issues[0], "git by setup") {
+		t.Fatalf("unexpected Windows symlink issue message: %q", winRep.Issues[0])
+	}
+
+	// 3. Broken Windows symlink surfaces both broken runnable state and sandbox symlink warning.
+	winBrokenSymlink := winSymlink
+	winBrokenSymlink.ShimRunnable = false
+	brokenCode, brokenOut, _ := runWithDiag(winBrokenSymlink, "--strict", "--no-color")
+	if brokenCode != 1 || !strings.Contains(brokenOut, "[FAIL] Shim binary:") || !strings.Contains(brokenOut, "AppContainer sandboxes") {
+		t.Fatalf("unexpected broken Windows symlink output (code=%d):\n%s", brokenCode, brokenOut)
+	}
+
+	// 4. Unix (Linux & macOS) symlink shims remain completely healthy ([OK]).
+	for _, unixOS := range []string{"linux", "darwin"} {
+		unixSymlink := setup.Diagnosis{
+			GOOS:                 unixOS,
+			GitByInPath:          true,
+			GitByPath:            "/opt/homebrew/bin/git-by",
+			ShimDir:              "/Users/alice/.git-by/shims",
+			ShimBinaryPath:       "/Users/alice/.git-by/shims/git",
+			ShimExists:           true,
+			ShimRunnable:         true,
+			ShimIsSymlink:        true,
+			ShimTarget:           "/opt/homebrew/bin/git-by",
+			InstalledVersion:     version,
+			AppVersion:           version,
+			VersionMatch:         true,
+			ShimDirInPath:        true,
+			ActiveInCurrentShell: true,
+			FirstGitInPath:       "/Users/alice/.git-by/shims/git",
+			RealGitPath:          gitExe,
+			HooksDir:             "/Users/alice/.git-by/hooks",
+		}
+		uCode, uOut, uErr := runWithDiag(unixSymlink, "--strict", "--no-color")
+		if uCode != 0 || uErr != "" {
+			t.Fatalf("expected %s symlink shim to pass --strict, got code=%d stderr=%q\n%s", unixOS, uCode, uErr, uOut)
+		}
+		if !strings.Contains(uOut, "[OK] Shim binary: /Users/alice/.git-by/shims/git (symlink -> /opt/homebrew/bin/git-by)") || !strings.Contains(uOut, "All health checks passed.") {
+			t.Fatalf("unexpected %s symlink doctor output:\n%s", unixOS, uOut)
+		}
+
+		uJSONCode, uJSON, _ := runWithDiag(unixSymlink, "--json", "--strict")
+		if uJSONCode != 0 {
+			t.Fatalf("expected %s symlink --json --strict to exit 0, got %d\n%s", unixOS, uJSONCode, uJSON)
+		}
+		var uRep doctorJSONReport
+		if err := json.Unmarshal([]byte(uJSON), &uRep); err != nil {
+			t.Fatalf("decode %s doctor JSON: %v", unixOS, err)
+		}
+		if !uRep.Healthy || !uRep.Shim.ShimIsSymlink || len(uRep.Issues) != 0 {
+			t.Fatalf("expected healthy %s symlink report, got %+v", unixOS, uRep)
+		}
+	}
+
+	// 5. Real filesystem setup.Diagnose integration check in isolated temp HOME.
+	fsHome := filepath.Join(t.TempDir(), "fs-home")
+	shimDir := setup.ShimDir(fsHome, nil)
+	shimPath := setup.ShimBinaryPath(fsHome, nil, runtime.GOOS)
+	verPath := setup.VersionFilePath(fsHome, nil)
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := ensureTestBinary(t)
+	binBytes, err := os.ReadFile(targetBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shimPath, binBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(verPath, []byte(version+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fsGlobalCfg := filepath.Join(fsHome, ".gitconfig")
+	if err := os.WriteFile(fsGlobalCfg, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shimFirstPath := shimDir + string(os.PathListSeparator) + env.binDir + string(os.PathListSeparator) + stripHostShimDirFromPath(os.Getenv("PATH"))
+	fsEnv := map[string]string{
+		"HOME":              fsHome,
+		"USERPROFILE":       fsHome,
+		"GIT_CONFIG_GLOBAL": fsGlobalCfg,
+		"PATH":              shimFirstPath,
+	}
+
+	fsCopyOut := env.mustRunApp(repo, fsEnv, "doctor", "--strict", "--no-color")
+	if !strings.Contains(fsCopyOut, "[OK] Shim binary:") || !strings.Contains(fsCopyOut, "(copy)") {
+		t.Fatalf("expected real filesystem copy shim to report [OK] (copy):\n%s", fsCopyOut)
+	}
+
+	// Exercise real filesystem symlink if the host OS/account allows os.Symlink.
+	if err := os.Remove(shimPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetBin, shimPath); err == nil {
+		symCode, symOut, _ := env.runApp(repo, fsEnv, "doctor", "--strict", "--no-color")
+		if runtime.GOOS == "windows" {
+			if symCode != 1 || !strings.Contains(symOut, "[WARN] Shim binary:") || !strings.Contains(symOut, "legacy symlink") {
+				t.Fatalf("expected real Windows symlink shim to fail --strict with [WARN], got code=%d:\n%s", symCode, symOut)
+			}
+		} else {
+			if symCode != 0 || !strings.Contains(symOut, "[OK] Shim binary:") || !strings.Contains(symOut, "symlink ->") {
+				t.Fatalf("expected real Unix symlink shim to pass --strict with [OK], got code=%d:\n%s", symCode, symOut)
+			}
+		}
+	}
+}
+
 func TestTrailersOnlyAndByAuthorConfig(t *testing.T) {
 	env := newTestRepo(t)
 	repo := env.repoDir
@@ -610,6 +811,16 @@ func TestRouterHelpStatsRegressionAndProtocolIsolation(t *testing.T) {
 	commitHelp := env.mustRunApp(repo, nil, "help", "commit")
 	if !strings.Contains(commitHelp, "--trailers-only") || !strings.Contains(commitHelp, "by.author") {
 		t.Fatalf("commit help missing --trailers-only / by.author:\n%s", commitHelp)
+	}
+	setupHelp := env.mustRunApp(repo, nil, "help", "setup")
+	for _, want := range []string{"HKCU\\Environment\\Path", "AppContainer", "HKLM Machine PATH", "--no-path", "--system"} {
+		if !strings.Contains(setupHelp, want) {
+			t.Fatalf("setup help missing %q:\n%s", want, setupHelp)
+		}
+	}
+	verOut := strings.TrimSpace(env.mustRunApp(repo, nil, "version"))
+	if verOut != "git-by version 1.0.4" {
+		t.Fatalf("expected version 1.0.4, got %q", verOut)
 	}
 
 	// Verify stats regression after stats_cmd.go extraction

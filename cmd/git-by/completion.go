@@ -339,10 +339,10 @@ _git-by() {
             ;;
         setup)
             _arguments \
-                '--no-path[Skip editing shell profiles]' \
+                '--no-path[Skip editing shell profiles and Windows PATH]' \
                 '--no-hooks[Skip installing global hooks fallback]' \
-                '--system[Windows only: update Machine PATH (Administrator)]' \
-                '(--uninstall --remove)'{--uninstall,--remove}'[Remove shim, global hooks, and shell profile blocks]' \
+                '--system[Windows only: also update HKLM Machine PATH (Administrator)]' \
+                '(--uninstall --remove)'{--uninstall,--remove}'[Remove shim, global hooks, shell profile blocks, and Windows PATH entries]' \
                 '--dry-run[Preview changes]' \
                 '--no-color[Disable ANSI colors]' \
                 '(-h --help)'{-h,--help}'[Show help]'
@@ -518,10 +518,10 @@ func renderFishCompletion() string {
 	writeFlag("stats", "help", "h", "Show help", "")
 
 	// setup
-	writeFlag("setup", "no-path", "", "Skip editing shell profiles", "")
+	writeFlag("setup", "no-path", "", "Skip editing shell profiles and Windows PATH", "")
 	writeFlag("setup", "no-hooks", "", "Skip installing global hooks fallback", "")
-	writeFlag("setup", "system", "", "Windows only: update Machine PATH (Administrator)", "")
-	writeFlag("setup", "uninstall", "", "Remove shim, global hooks, and shell profile blocks", "")
+	writeFlag("setup", "system", "", "Windows only: also update HKLM Machine PATH (Administrator)", "")
+	writeFlag("setup", "uninstall", "", "Remove shim, global hooks, shell profile blocks, and Windows PATH entries", "")
 	writeFlag("setup", "remove", "", "Alias for --uninstall", "")
 	writeFlag("setup", "dry-run", "", "Preview changes", "")
 	writeFlag("setup", "no-color", "", "Disable ANSI colors", "")

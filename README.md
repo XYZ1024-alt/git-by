@@ -112,9 +112,9 @@ git by setup
 | :--- | :--- | :--- |
 | **macOS** | `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.bashrc` (if present), `~/.config/fish/conf.d/git-by.fish` | Re-promotes the shim *after* `/etc/zprofile`'s `path_helper` reorders `/usr/bin`; symlinks to stable `$PATH` `git-by` (Homebrew-safe). |
 | **Linux** | `~/.zshenv`, `~/.profile`, `~/.bashrc`, `~/.config/fish/conf.d/git-by.fish`, `~/.config/environment.d/10-git-by.conf` | `environment.d` propagates the shim into systemd desktop & IDE sessions. |
-| **Windows** | PowerShell 7 & Windows PowerShell 5.1 `$PROFILE`, Git Bash (`~/.bashrc`, `~/.bash_profile`) | No admin privileges required; uses atomic copy + version stamp with NTFS rename-aside to avoid self-locking. |
+| **Windows** | PowerShell 7 & Windows PowerShell 5.1 `$PROFILE`, Git Bash (`~/.bashrc`, `~/.bash_profile`), `HKCU\Environment\Path` (User `PATH`) | Deploys an atomic standalone binary copy (never a symlink) with NTFS `Rename-Aside` upgrade safety and grants AppContainer sandbox Read & Execute ACLs (`ALL APPLICATION PACKAGES` / `ALL RESTRICTED APPLICATION PACKAGES`) so sandboxed agents (`agy`, `codex`, etc.) execute `shims\git.exe` seamlessly. |
 
-> **Windows `Machine PATH` & Optional `--system`:** Windows constructs process `PATH` in fixed `Machine PATH + User PATH` order, and Git for Windows installs into `Machine PATH` (`C:\Program Files\Git\cmd`), so writing `HKCU\Environment\Path` cannot precede system Git. By default, `git by setup` prepends via shell profiles (zero overhead for background non-profile processes). If you also want shim coverage for `pwsh -NoProfile`, direct `CreateProcess("git")` spawns, or desktop GUI buttons, run **`git by setup --system`** from an elevated Administrator terminal to prepend `%USERPROFILE%\.git-by\shims` to `Machine PATH`.
+> **Windows `User PATH`, AppContainer Sandboxes & Optional `--system`:** By default (without Administrator privileges), `git by setup` registers `%USERPROFILE%\.git-by\shims` in `HKCU\Environment\Path` (User `PATH`) — enabling AppContainer sandboxes such as `agy` and `codex` to discover and grant execute capability to the shim directory at startup — and prepends it ahead of system Git in PowerShell 7, Windows PowerShell 5.1, and Git Bash profiles. Because Windows constructs raw process `PATH` in fixed `Machine PATH + User PATH` order and Git for Windows typically resides in `Machine PATH` (`C:\Program Files\Git\cmd`), non-profile processes (`pwsh -NoProfile`, direct `CreateProcess("git")` spawns, or desktop GUI Commit buttons) still resolve `Machine PATH` first unless you also run **`git by setup --system`** from an elevated Administrator terminal to prepend `%USERPROFILE%\.git-by\shims` to `HKLM` `Machine PATH`.
 
 After initial setup:
 
@@ -373,10 +373,10 @@ flowchart TD
 <br />
 
 **`git by setup`**
-- `--no-path` — Skip editing shell profiles or Windows registry
+- `--no-path` — Skip editing shell profiles and Windows `PATH` registries (`HKCU` User `PATH` / `HKLM` Machine `PATH`)
 - `--no-hooks` — Skip installing `~/.git-by/hooks` and configuring global `core.hooksPath`
-- `--system` — Windows only (run from an elevated Administrator terminal): prepend/remove `%USERPROFILE%\.git-by\shims` in system `Machine PATH` and broadcast `WM_SETTINGCHANGE`
-- `--uninstall` (alias `--remove`) — Remove the shim binary, managed global hooks (restoring `by.previousHooksPath`), and managed `# >>> git-by initialize >>>` blocks cleanly
+- `--system` — Windows only (run from an elevated Administrator terminal): additionally prepend/remove `%USERPROFILE%\.git-by\shims` in `HKLM` `Machine PATH` and broadcast `WM_SETTINGCHANGE`
+- `--uninstall` (alias `--remove`) — Remove the shim binary, managed global hooks (restoring `by.previousHooksPath`), managed `# >>> git-by initialize >>>` profile blocks, and Windows `PATH` entries cleanly
 - `--dry-run` — Preview planned changes without writing to disk or registry
 - `--no-color` — Disable ANSI color output
 

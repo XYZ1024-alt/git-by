@@ -59,7 +59,7 @@ func (a *App) cmdSetup(args []string) int {
 	})
 	if err != nil {
 		if errors.Is(err, setup.ErrAccessDenied) {
-			fmt.Fprintf(a.stderr, "git-by setup: %v (re-run in an elevated Administrator terminal for --system, or run 'git by setup' without --system to configure user shell profiles)\n", err)
+			fmt.Fprintf(a.stderr, "git-by setup: %v (re-run in an elevated Administrator terminal for --system, or run 'git by setup' without --system to configure user shell profiles and User PATH)\n", err)
 			return 1
 		}
 		fmt.Fprintf(a.stderr, "git-by setup: %v\n", err)
@@ -133,21 +133,26 @@ func (a *App) renderSetupSummary(summary setup.Summary, noPath bool, noHooks boo
 }
 
 func (a *App) printSetupHelp(w io.Writer) {
-	fmt.Fprint(w, `Usage:
+	_, _ = io.WriteString(w, `Usage:
   git by setup [--no-path] [--no-hooks] [--system] [--uninstall | --remove] [--dry-run] [--no-color] [-h | --help]
 
 Installs, updates, or removes the ~/.git-by/shims/git PATH wrapper, the
 ~/.git-by/hooks global Git hooks fallback (preserving per-repo and pre-existing
-global hooks for in-process gitoxide/libgit2 clients), and managed shell profile
-PATH blocks with zero agent prompt or config intrusion.
+global hooks for in-process gitoxide/libgit2 clients), and managed PATH entries
+with zero agent prompt or config intrusion.
+
+On Windows, 'git by setup' deploys a standalone binary copy (never a symlink)
+with AppContainer sandbox Read & Execute ACLs, configures PowerShell 7, Windows
+PowerShell 5.1, and Git Bash profiles, and registers %USERPROFILE%\.git-by\shims
+in HKCU\Environment\Path (User PATH) without requiring Administrator privileges.
 
 Flags:
-  --no-path            Skip editing shell profiles (and Windows PATH)
+  --no-path            Skip editing shell profiles and Windows PATH registries (HKCU User PATH / HKLM Machine PATH)
   --no-hooks           Skip installing/configuring global ~/.git-by/hooks and core.hooksPath
-  --system             Windows only: also prepend/remove the shim dir in Machine PATH (requires Administrator)
-  --uninstall          Remove the shim binary, managed global hooks, and shell profile PATH blocks
+  --system             Windows only: additionally prepend/remove the shim dir in HKLM Machine PATH (requires Administrator)
+  --uninstall          Remove the shim binary, managed global hooks, shell profile blocks, and Windows PATH entries
   --remove             Alias for --uninstall
-  --dry-run            Preview planned changes without writing to disk
+  --dry-run            Preview planned changes without writing to disk or registry
   --no-color           Disable ANSI colors in output
   -h, --help           Show this help
 `)

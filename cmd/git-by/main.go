@@ -14,7 +14,7 @@ import (
 	"github.com/XYZ1024-alt/git-by/internal/shim"
 )
 
-var version = "1.0.3"
+var version = "1.0.4"
 
 func main() {
 	exePath, _ := os.Executable()
@@ -43,15 +43,16 @@ func main() {
 // App encapsulates CLI execution dependencies so subcommands and shim mode can
 // be tested both in-process and via compiled binary execution.
 type App struct {
-	stdin     io.Reader
-	stdout    io.Writer
-	stderr    io.Writer
-	lookupEnv func(string) (string, bool)
-	environ   func() []string
-	workDir   string
-	exePath   string
-	now       func() time.Time
-	probeFn   func(probe.Options) probe.Result
+	stdin      io.Reader
+	stdout     io.Writer
+	stderr     io.Writer
+	lookupEnv  func(string) (string, bool)
+	environ    func() []string
+	workDir    string
+	exePath    string
+	now        func() time.Time
+	probeFn    func(probe.Options) probe.Result
+	diagnoseFn func(setup.DiagnoseOptions) setup.Diagnosis
 }
 
 func (a *App) envLookup() func(string) (string, bool) {
@@ -165,6 +166,13 @@ func (a *App) runProbe(repoRoot string) probe.Result {
 		return a.probeFn(opts)
 	}
 	return probe.Detect(opts)
+}
+
+func (a *App) runDiagnose(opts setup.DiagnoseOptions) setup.Diagnosis {
+	if a.diagnoseFn != nil {
+		return a.diagnoseFn(opts)
+	}
+	return setup.Diagnose(opts)
 }
 
 func envFlagEnabled(lookup func(string) (string, bool), key string) bool {
